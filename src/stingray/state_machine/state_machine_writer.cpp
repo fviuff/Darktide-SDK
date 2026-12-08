@@ -5,6 +5,7 @@
 #include "stingray/murmur_hash.h"
 #include "stingray/resource_name.h"
 
+#include <tuple>
 #include <cctype>
 #include <cstring>
 #include <algorithm>
@@ -774,13 +775,15 @@ bool make_direct_body(const std::vector<DirectEventState>& states,
                 }
             }
             body.u32(0); body.u32(2); // words b0/b4
-            // timeline: {time in seconds, event id32, 1 = send the state machine event}, in time order
-            auto markers = state.events_at;
-            std::stable_sort(markers.begin(), markers.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            // timeline: {time in seconds, id32, 1 = send the state machine event / 0 = script trigger}, in time order
+            std::vector<std::tuple<float, std::string, std::uint32_t>> markers;
+            for (const auto& [time, event] : state.events_at) markers.emplace_back(time, event, 1u);
+            for (const auto& [time, script] : state.scripts_at) markers.emplace_back(time, script, 0u);
+            std::stable_sort(markers.begin(), markers.end(), [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
             body.u32(static_cast<std::uint32_t>(markers.size()));
-            for (const auto& [time, event] : markers) {
+            for (const auto& [time, name, type] : markers) {
                 std::uint32_t time_bits{}; std::memcpy(&time_bits, &time, sizeof(time_bits));
-                body.u32(time_bits); body.u32(name_id32(event)); body.u32(1);
+                body.u32(time_bits); body.u32(name_id32(name)); body.u32(type);
             }
             // exit event: sent once when the clip has this many seconds left
             std::uint32_t exit_bits{}; std::memcpy(&exit_bits, &state.exit_blend, sizeof(exit_bits));

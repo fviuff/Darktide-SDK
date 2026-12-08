@@ -2,12 +2,12 @@
 namespace dtglb::compiler {
 const TargetProfile& darktide_target_profile() noexcept {
     static const TargetProfile profile{
-        "darktide", "Warhammer 40,000: Darktide", 115, 61, 43,
+        "darktide", "Warhammer 40,000: Darktide", 118, 68, 43,
         {{
-            {"unit", 115, "unit", TargetSidecarStrategy::None},
+            {"unit", 118, "unit", TargetSidecarStrategy::None},
             {"bones", 0, "bones", TargetSidecarStrategy::None},
             {"animation", 0, "animation", TargetSidecarStrategy::None},
-            {"material", 61, "material", TargetSidecarStrategy::HashedMaterialStream},
+            {"material", 68, "material", TargetSidecarStrategy::HashedMaterialStream},
             {"texture", 0, "texture", TargetSidecarStrategy::HashedTextureStream},
             {"package", 43, "package", TargetSidecarStrategy::None},
             {"state_machine", 0, "state_machine", TargetSidecarStrategy::None},

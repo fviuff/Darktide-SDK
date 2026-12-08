@@ -8,7 +8,8 @@ namespace dtglb::stingray::bones {
 
 struct BonesResource {
     std::string resource_name;
-    std::vector<std::string> names;
+    std::vector<std::string> names;      // empty strings where the BONES carries only hashes (the game's do)
+    std::vector<std::uint32_t> hashes;   // IdString32 of each bone (filled by load_cooked_bones)
     std::vector<std::uint32_t> lod_counts;
 };
 
@@ -32,11 +33,11 @@ bool load_cooked_bones(
     BonesResource& resource,
     std::string& error);
 
-// Produces source ordinal -> reference ordinal. Both lists must describe the
-// same complete skeleton with unique names; partial or ambiguous mappings fail.
+// Produces source ordinal -> reference ordinal, matching the source names' IdString32 against the reference
+// hashes. Both must describe the same complete skeleton; partial or ambiguous mappings fail.
 bool map_bone_names(
     const std::vector<std::string>& source_names,
-    const std::vector<std::string>& reference_names,
+    const std::vector<std::uint32_t>& reference_hashes,
     std::vector<std::uint32_t>& source_to_reference,
     std::string& error);
 

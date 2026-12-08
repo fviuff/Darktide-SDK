@@ -1,4 +1,4 @@
-"""Particle effects: an Empty holds a particle effect, edited like in the Stingray particle editor.
+"""Particle effects: an Empty holds a particle effect.
 
 An effect has systems; a system has particle channels (the data each particle carries), initializers (run when a
 particle is born), simulators (run every frame: emitters, ageing, forces, collisions...) and visualizers (how the
@@ -451,7 +451,8 @@ def fill_settings(settings, effect):
             for name, kind in schema()["visualizers"][item["type"]]:
                 field = visualizer.fields.add()
                 field.name = name
-                _set_field(system, field, kind, item[name])
+                # no hash: the compiler gives the visualizer its own key
+                _set_field(system, field, kind, item.get(name, "") if name == "hash" else item[name])
             for channel in item.get("vertex", []):
                 vertex = visualizer.vertex.add()
                 vertex.component, vertex.type, vertex.set = channel["component"], channel["type"], channel["set"]

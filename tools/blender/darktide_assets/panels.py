@@ -561,6 +561,8 @@ class DARKTIDE_PT_material(_SidebarPanel, bpy.types.Panel):
         layout.prop(settings, "mode")
         if settings.mode not in ("external", "template"):
             layout.prop(settings, "double_sided")
+        if settings.mode not in ("donor", "template"):
+            layout.prop(settings, "follows_body")
         if settings.mode == "external":
             layout.prop(settings, "resource")
         elif settings.mode == "game_shader":
@@ -640,6 +642,8 @@ class DARKTIDE_PT_material(_SidebarPanel, bpy.types.Panel):
             cutoff.active = settings.own_clip
             cutoff.prop(settings, "own_cutoff")
             layout.prop(settings, "own_decal")
+            if settings.own_decal:
+                layout.prop(settings, "own_decal_gear")
             layout.prop(settings, "surface")
         elif settings.mode == "donor":
             layout.prop(settings, "donor_stream")

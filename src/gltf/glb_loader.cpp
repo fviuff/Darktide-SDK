@@ -1,9 +1,11 @@
 #include "gltf/glb_loader.h"
 #include "gltf/gltf_images.h"
 #include "gltf/gltf_meshes.h"
+#include "gltf/json_value.h"
 #include "compiler/asset_definition_resolver.h"
 #include "compiler/resource_key.h"
 #include "stingray/texture/texture_writer.h"
+#include "stingray/unit/wrap_deform.h"
 
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
@@ -1557,7 +1559,7 @@ MaterialInfo convert_material(const cgltf_data* data, const cgltf_material& sour
     material.name = source.name ? source.name : "material_" + std::to_string(index);
     if (const auto payload = authored_payload(data, source.extras, "darktide_material")) {
         const std::string location = "material[" + std::to_string(index) + "].extras.darktide_material";
-        const auto members = authored_members(*payload, location, {"version", "mode", "resource", "template", "surface", "family", "stream", "variable_overrides", "variables", "textures", "shader_streams", "weapon", "code", "parameters", "runtime_textures", "alpha_clip", "decal"});
+        const auto members = authored_members(*payload, location, {"version", "mode", "resource", "template", "surface", "family", "stream", "variable_overrides", "variables", "textures", "shader_streams", "weapon", "code", "parameters", "runtime_textures", "alpha_clip", "decal", "wrap_deform"});
         authored_version(members, location, "darktide_material");
         const auto mode = authored_string(members, "mode", location);
         if (mode == "generated") {
@@ -1649,9 +1651,10 @@ MaterialInfo convert_material(const cgltf_data* data, const cgltf_material& sour
             material.intent = MaterialInfo::Intent::Shader;
             material.shader_code = authored_string(members, "code", location);
             if (const auto decal = members.find("decal"); decal != members.end()) {
-                if (decal->second != "true" && decal->second != "false")
-                    throw std::runtime_error(location + ".decal: must be true or false");
-                material.shader_decal = decal->second == "true";
+                if (decal->second != "true" && decal->second != "false" && decal->second != "\"gear\"")
+                    throw std::runtime_error(location + ".decal: must be true, false or \"gear\"");
+                material.shader_decal = decal->second != "false";
+                material.shader_decal_gear = decal->second == "\"gear\"";
             }
             if (const auto clip = members.find("alpha_clip"); clip != members.end()) {
                 material.shader_alpha_clip = authored_number(clip->second, location + ".alpha_clip");
@@ -1690,6 +1693,13 @@ MaterialInfo convert_material(const cgltf_data* data, const cgltf_material& sour
             if (weapon->second != "true" && weapon->second != "false")
                 throw std::runtime_error(location + ": weapon must be true or false");
             material.weapon = weapon->second == "true";
+        }
+        if (const auto wrap = members.find("wrap_deform"); wrap != members.end()) {
+            AuthoredMembers wrapper; wrapper.emplace("wrap_deform", wrap->second);
+            stingray::unit::WrapCage cage;
+            if (!stingray::unit::wrap_cage_from_name(authored_string(wrapper, "wrap_deform", location), cage))
+                throw std::runtime_error(location + ".wrap_deform: use body, head or ogryn_head");
+            material.wrap_deform = static_cast<std::uint8_t>(cage);
         }
     }
     material.double_sided = source.double_sided != 0;
@@ -2525,6 +2535,25 @@ void populate_animations(const cgltf_data* data, Scene& out) {
         AnimationInfo animation;
         animation.source_index = static_cast<int>(animation_index);
         animation.name = source.name ? source.name : "animation_" + std::to_string(animation_index);
+        // extras.darktide_triggers: [{"name": event, "time": seconds}], the events the clip sends at their time
+        {
+            std::string_view text;
+            if (source.extras.data) text = source.extras.data;
+            else if (data->json && source.extras.end_offset > source.extras.start_offset && source.extras.end_offset <= data->json_size)
+                text = std::string_view(data->json + source.extras.start_offset, source.extras.end_offset - source.extras.start_offset);
+            if (!text.empty()) {
+                json::Value extras;
+                std::string problem;
+                if (json::parse(text, extras, problem))
+                    if (const auto* list = extras.find("darktide_triggers"); list && list->is_array())
+                        for (const auto& item : list->items) {
+                            const auto* name = item.find("name");
+                            const auto* time = item.find("time");
+                            if (name && name->is_string() && time && time->is_number())
+                                animation.triggers.push_back({static_cast<float>(time->number), name->string});
+                        }
+            }
+        }
         animation.tracks.reserve(source.channels_count);
         bool has_active_source_channel = false;
         for (cgltf_size channel_index = 0; channel_index < source.channels_count; ++channel_index) {
@@ -2976,6 +3005,7 @@ void add_primitive(const cgltf_data* data,
                                        effective_material(data, source, options));
     if (primitive.material >= 0 && static_cast<std::size_t>(primitive.material) < out.materials.size()) {
         primitive.material_name = out.materials[static_cast<std::size_t>(primitive.material)].name;
+        primitive.wrap_deform = out.materials[static_cast<std::size_t>(primitive.material)].wrap_deform;
     }
     bool primitive_approximated = false;
     bool world_position_clamped = false;
@@ -3588,6 +3618,7 @@ bool load_scene(const std::filesystem::path& path, Scene& out, std::string& erro
         populate_skins(data, out);
         populate_animations(data, out);
         populate_active_primitives(data, out, options);
+        if (options.asset_definition) out.asset_definition = *options.asset_definition;
         if (!compiler::resolve_asset_definition(out, error)) return false;
         const auto active_images = active_image_indices(out);
         const auto optional_images = optional_active_image_indices(out);

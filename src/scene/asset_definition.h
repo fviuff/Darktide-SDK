@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -64,6 +66,24 @@ struct NodeActorDefinition {
     int source_node = -1;
 };
 
+// An actor as Stingray's .physics source lists it (a UNIT actor record): on its node, with shapes each taken from a
+// mesh node (drawn or not) in the actor's frame. Templates are physics_properties names or "#xxxxxxxx" ids.
+struct SourceActorShape {
+    ColliderShape shape = ColliderShape::Convex;
+    std::string shape_template = "default";
+    std::string material = "default";
+    int source_node = -1;
+};
+
+struct SourceActorDefinition {
+    std::string name;
+    std::string actor_template = "static";
+    float mass = 0.0f;
+    bool enabled = true;  // created when the unit spawns
+    int source_node = -1;
+    std::vector<SourceActorShape> shapes;
+};
+
 // A UNIT volume on a node (Unit.is_point_inside_volume, Unit.volume_height...): the node's mesh is a prism
 // standing on its flat bottom face, whose outline is the volume's floor and whose height is the volume's height.
 // Not drawn and not physical.
@@ -122,6 +142,20 @@ struct LodLevel {
     int source_node = -1;
 };
 
+// A LOD object as Stingray's unit source lists it: steps of mesh nodes (a node may draw in several steps), each
+// drawn while the object's bounding volume covers between from and to of the screen height; the bounding volume is
+// the first mesh of bounding_node and the object turns with orientation_node. Used instead of lod_levels when given.
+struct LodStepDefinition {
+    float from = 1.0f, to = 0.0f;
+    std::vector<int> nodes;
+};
+
+struct LodObjectDefinition {
+    std::string name = "lod";
+    int bounding_node = -1, orientation_node = -1;
+    std::vector<LodStepDefinition> steps;
+};
+
 // The Darktide settings of a node's lamp beyond what glTF carries (Light.* in Lua names them). An area lamp (glTF has
 // none) brings its colour, power and range here too and becomes the node's light.
 struct LightSettings {
@@ -137,6 +171,9 @@ struct LightSettings {
     bool dynamic = false;
     std::string ies;                      // the game's IES profile (resource path or #hash), empty = none
     std::string ies_extract;              // limn extract folder the profile is copied from
+    bool box = false;                     // a box lamp: lights what is inside box_min..box_max (node space)
+    std::array<float, 3> box_min{}, box_max{};
+    std::uint64_t material = 0;           // the lamp's light material (resource name hash), 0 = none
 };
 
 // How the meshes of a node (and the nodes below it, nearest setting wins) draw: in view and/or into shadows.
@@ -144,6 +181,9 @@ struct RenderSetting {
     int source_node = -1;
     bool visible = true;
     bool shadow = true;
+    bool occluder = false;         // hides what is behind it from the renderer (0x10)
+    bool surface_queries = false;  // scripts can ask for its surface (0x20)
+    bool culling = true;           // culled by its bounding volume (else 0x4)
 };
 
 // A node whose subtree becomes a unit of its own next to the main one (same build, shared materials and
@@ -160,15 +200,23 @@ struct AssetDefinition {
     std::vector<BodyDefinition> node_bodies;
     std::vector<JointDefinition> joints;
     std::vector<NodeActorDefinition> node_actors;
+    std::vector<SourceActorDefinition> source_actors;
+    std::vector<int> collision_only_nodes;  // meshes that are only physics shapes, never drawn
     std::vector<VolumeDefinition> volumes;
     std::vector<MoverDefinition> movers;
     std::vector<VisibilityGroupMember> visibility_groups;
     std::vector<DangleDefinition> dangles;
     std::vector<AimDefinition> aims;
     std::vector<LodLevel> lod_levels;
+    std::vector<LodObjectDefinition> lod_objects;
     std::vector<RenderSetting> render_settings;
     std::vector<LightSettings> light_settings;
+    // the simple animation's named groups: {name, node names}, each binding track i to its i-th node (empty: one unnamed
+    // group on the animation's joints); Unit.play_simple_animation picks a group by name
+    std::vector<std::pair<std::string, std::vector<std::string>>> simple_animation_groups;
     std::string flow;   // authored unit flow graph (JSON, stingray/flow/flow_authoring.h), empty = none
+    // a unit flow already in the engine's form (flow resource + its dynamic data), used when flow is empty
+    std::vector<std::uint8_t> flow_resource, flow_data;
     std::string script_data;   // Unit.get_data values (JSON object, stingray/unit/script_data.h), empty = none
     // every authored flow and unit data with the node that carried it: one per unit of the build (parts have
     // their own); flow and script_data above are the main unit's

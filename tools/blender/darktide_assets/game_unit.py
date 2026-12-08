@@ -1,8 +1,8 @@
 """Import the nodes of any game unit (gear, weapon parts, props, characters) as named empties.
 
 The game finds attach points (ap_*), effect points (fx_*) and animated nodes by name, so a replacement unit
-has to carry the same names in the same places. Names come from every BONES file in the extract folder plus
-common attach/effect words; a node whose name is unknown keeps its hash as "#1234abcd", which the compiler
+has to carry the same names in the same places. Names come from the add-on's bone name table, every BONES file in the
+extract folder and common attach/effect words; a node whose name is unknown keeps its hash as "#1234abcd", which the compiler
 writes back as that hash.
 """
 import glob
@@ -14,7 +14,7 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 from . import breed
-from .reference_skeleton import ReferenceSkeletonError, _murmur64, _parse_bones, _parse_unit, _read_unit
+from .reference_skeleton import ReferenceSkeletonError, _murmur64, _parse_bones, _parse_unit, _read_unit, bone_name_table
 
 _PART_WORDS = (
     "barrel", "muzzle", "magazine", "sight", "stock", "grip", "receiver", "flashlight", "bayonet", "bullet",
@@ -47,6 +47,7 @@ def name_table(folder):
                     names[_id32(prefix + word + suffix)] = prefix + word + suffix
         for name in _EXTRA_NAMES:
             names[_id32(name)] = name
+        names.update(bone_name_table())
         for path in glob.glob(os.path.join(folder, "*.bones")):
             try:
                 with open(path, "rb") as source:
@@ -54,7 +55,8 @@ def name_table(folder):
             except (OSError, ReferenceSkeletonError):
                 continue
             for name in bone_names:
-                names[_id32(name)] = name
+                if not name.startswith("#"):
+                    names[_id32(name)] = name
         _name_cache[key] = names
     return names
 
@@ -133,8 +135,8 @@ def read_unit_physics(blob):
 
 
 def read_unit_tail(blob):
-    """nodes, actors, movers and state_machine (resource path, "" for none) of a game unit; movers and
-    state_machine are None when a section before them can't be read."""
+    """nodes, actors, movers and state_machine ("#<16 hex>" resource name hash, "" for none) of a game unit; movers
+    and state_machine are None when a section before them can't be read."""
     nodes, reader = _read_unit(blob)
 
     def u32():
@@ -204,9 +206,9 @@ def read_unit_tail(blob):
         if u32():                                         # unused
             raise ReferenceSkeletonError("unknown records")
         reader.take(1)                                    # animated
-        size = u32()
-        state_machine = reader.take(size).decode("utf-8")
-    except (ReferenceSkeletonError, UnicodeDecodeError):
+        machine = int.from_bytes(reader.take(8), "little")    # state machine resource name hash
+        state_machine = "#%016x" % machine if machine else ""
+    except ReferenceSkeletonError:
         pass
     return {"nodes": nodes, "actors": unit_actors, "movers": movers, "state_machine": state_machine}
 

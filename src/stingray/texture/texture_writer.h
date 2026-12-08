@@ -69,7 +69,6 @@ bool write_native_texture_rgba(
 // The game's texture bodies come as kind 1 (Oodle-packed DDS) or kind 0 (plain DDS, no chunk table);
 // returns kind 1 either way, which is what the Custom Assets patcher takes.
 bool texture_body_as_kind1(const std::vector<std::uint8_t>& body, std::vector<std::uint8_t>& out, std::string& error);
-
 // Encode an image as a texture body laid out exactly like one of the game's textures (its kind 0 or kind 1 body):
 // same size, mip count, pixel format and footer, so it can stand in for it in a material. Block-compressed mips above
 // 32 KiB go to *stream (streamed when on screen, like the compiler's own textures); empty when nothing streams.
@@ -86,5 +85,10 @@ bool mip_image(std::uint32_t dxgi_format, std::uint32_t width, std::uint32_t hei
                ImageRGBA& out, std::string& error);
 
 bool write_png(const ImageRGBA& image, const std::filesystem::path& path, std::string& error);
+// a plain texture's stored mips (largest first) as a DDS file in their own format; srgb: written as the format's sRGB
+// variant where it has one (the game keeps the sRGB choice in a flag, DDS readers in the format)
+bool write_dds(std::uint32_t dxgi_format, std::uint32_t width, std::uint32_t height,
+               const std::vector<std::vector<std::uint8_t>>& mips, bool srgb, const std::filesystem::path& path,
+               std::string& error);
 
 } // namespace dtglb::stingray::texture

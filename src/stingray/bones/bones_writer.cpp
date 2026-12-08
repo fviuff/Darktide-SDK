@@ -144,53 +144,55 @@ bool load_cooked_bones(const std::filesystem::path& path, const std::string& res
     if (lods.front() != count) { error = "BONES first LOD does not contain all bones"; return false; }
     for (std::size_t i = 0; i < lods.size(); ++i)
         if (!lods[i] || lods[i] > count || (i && lods[i] > lods[i - 1])) { error = "BONES LOD table is invalid"; return false; }
+    std::unordered_set<std::uint32_t> seen_hashes;
+    for (const auto hash : hashes)
+        if (!seen_hashes.insert(hash).second) { error = "BONES identities are not unique"; return false; }
+    resource.resource_name = resource_name;
+    resource.hashes = hashes;
+    resource.lod_counts = lods;
+    // the game's BONES carry only the hashes and LOD table; older ones (and ours) add the names
+    if (body.size() == fixed) {
+        resource.names.assign(count, std::string());
+        return true;
+    }
     std::size_t cursor = fixed;
     std::vector<std::string> names;
     names.reserve(count);
     std::unordered_set<std::string> seen_names;
-    std::unordered_set<std::uint32_t> seen_hashes;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto terminator = std::find(body.begin() + static_cast<std::ptrdiff_t>(cursor), body.end(), 0);
         if (terminator == body.end()) { error = "BONES name is not NUL terminated"; return false; }
         std::string name(reinterpret_cast<const char*>(body.data() + cursor),
                          static_cast<std::size_t>(terminator - (body.begin() + static_cast<std::ptrdiff_t>(cursor))));
         if (name.empty() || !valid_utf8(name) || id32_from_id64(name) != hashes[i]) { error = "BONES name/hash mismatch or invalid UTF-8"; return false; }
-        if (!seen_names.insert(name).second || !seen_hashes.insert(hashes[i]).second) {
-            error = "BONES identities are not unique"; return false;
-        }
+        if (!seen_names.insert(name).second) { error = "BONES identities are not unique"; return false; }
         names.push_back(std::move(name));
         cursor = static_cast<std::size_t>(terminator - body.begin()) + 1;
     }
     if (cursor != body.size()) { error = "BONES has trailing bytes"; return false; }
-    resource.resource_name = resource_name;
     resource.names = std::move(names);
-    resource.lod_counts = std::move(lods);
     return true;
 }
 
 bool map_bone_names(const std::vector<std::string>& source_names,
-                    const std::vector<std::string>& reference_names,
+                    const std::vector<std::uint32_t>& reference_hashes,
                     std::vector<std::uint32_t>& source_to_reference,
                     std::string& error) {
     source_to_reference.clear();
-    if (source_names.empty() || source_names.size() != reference_names.size()) {
+    if (source_names.empty() || source_names.size() != reference_hashes.size()) {
         error = "reference BONES must contain exactly the source skin joint set";
         return false;
     }
-    std::unordered_map<std::string, std::uint32_t> reference_indices;
-    for (std::size_t i = 0; i < reference_names.size(); ++i) {
-        if (reference_names[i].empty() || !reference_indices.emplace(reference_names[i], static_cast<std::uint32_t>(i)).second) {
-            error = "reference BONES contains an ambiguous joint name";
-            return false;
-        }
-    }
+    std::unordered_map<std::uint32_t, std::uint32_t> reference_indices;
+    for (std::size_t i = 0; i < reference_hashes.size(); ++i)
+        reference_indices.emplace(reference_hashes[i], static_cast<std::uint32_t>(i));
     std::unordered_set<std::string> seen_source;
     source_to_reference.reserve(source_names.size());
     for (const auto& name : source_names) {
         if (name.empty() || !seen_source.insert(name).second) {
             source_to_reference.clear(); error = "source skin contains an ambiguous joint name"; return false;
         }
-        const auto found = reference_indices.find(name);
+        const auto found = reference_indices.find(id32_from_id64(name));
         if (found == reference_indices.end()) {
             source_to_reference.clear(); error = "source skin joint is absent from reference BONES: " + name; return false;
         }

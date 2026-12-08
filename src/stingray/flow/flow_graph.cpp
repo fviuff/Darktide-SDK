@@ -669,7 +669,8 @@ void for_each_slot(Node& node, const std::function<void(std::uint32_t& slot, con
 bool add_node(Graph& graph, std::uint32_t type_number, std::size_t& index, std::string& error) {
     const NodeType* type = node_type(type_number);
     if (!type || type->name.empty()) { error = "unknown node type"; return false; }
-    if (type->codec != Codec::kFixed) { error = type->name + " nodes carry per-node data and are made by their own tools"; return false; }
+    // story nodes are fixed nodes plus one output per marker; they are made without markers
+    if (type->codec != Codec::kFixed && type->codec != Codec::kStory) { error = type->name + " nodes carry per-node data and are made by their own tools"; return false; }
     if (type_number == 0xdc) { error = "touch_contact nodes are not written yet"; return false; }
     if (graph.nodes.size() >= 0x10000) { error = "a flow holds at most 65536 nodes"; return false; }
     Node node;

@@ -16,7 +16,7 @@ from .panels import DARKTIDE_PT_bone_aim, DARKTIDE_PT_bone_dangle, DarktidePrefe
 bl_info = {
     "name": "Darktide Assets",
     "author": "fviuff",
-    "version": (0, 7, 0),
+    "version": (0, 8, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Darktide",
     "category": "Import-Export",

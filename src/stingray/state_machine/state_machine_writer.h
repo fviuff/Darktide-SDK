@@ -41,6 +41,7 @@ struct DirectEventState {
     bool additive = false;
     // Timeline: state machine events sent when the clip reaches a time (seconds), like Unit.animation_event.
     std::vector<std::pair<float, std::string>> events_at;
+    std::vector<std::pair<float, std::string>> scripts_at;  // script triggers (marker type 0)
     // Exit event: sent once when exit_blend seconds of the clip are left (e.g. back to idle after a one-shot).
     std::string exit_event;
     float exit_blend = 0.2f;

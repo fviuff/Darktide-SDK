@@ -1398,7 +1398,7 @@
    "fields": [
     {
      "name": "rotation",
-     "kind": "channel"
+     "kind": "vertex"
     },
     {
      "name": "tangent",
@@ -1541,6 +1541,10 @@
    "type": "billboard",
    "fields": [
     {
+     "name": "hash",
+     "kind": "name"
+    },
+    {
      "name": "material",
      "kind": "resource"
     },
@@ -1623,6 +1627,10 @@
   {
    "type": "ribbon",
    "fields": [
+    {
+     "name": "hash",
+     "kind": "name"
+    },
     {
      "name": "material",
      "kind": "resource"

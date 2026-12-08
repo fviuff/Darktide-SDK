@@ -16,4 +16,11 @@ inline std::uint32_t name_id32(std::string_view s) {
         return static_cast<std::uint32_t>(std::strtoul(std::string(s.substr(1)).c_str(), nullptr, 16));
     return id32_from_id64(s);
 }
+// Resource paths: "unnamed/<16 hex>" is a game resource only known by its hash and stands for that hash.
+inline std::uint64_t resource_id(std::string_view s) {
+    if (s.size() == 24 && s.substr(0, 8) == "unnamed/" &&
+        s.find_first_not_of("0123456789abcdefABCDEF", 8) == std::string_view::npos)
+        return std::strtoull(std::string(s.substr(8)).c_str(), nullptr, 16);
+    return id64(s);
+}
 }

@@ -44,7 +44,7 @@ std::uint64_t type_id(const std::string& type) { return id64(type); }
 std::uint64_t name_id(const std::string& name_or_hash) {
     static const std::regex hex("^[0-9a-fA-F]{16}$");
     if (std::regex_match(name_or_hash, hex)) return std::stoull(name_or_hash, nullptr, 16);
-    return id64(name_or_hash);
+    return resource_id(name_or_hash);
 }
 
 bool GameBundles::open(const std::filesystem::path& bundle_folder, std::string& error) {

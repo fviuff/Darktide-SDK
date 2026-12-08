@@ -37,10 +37,12 @@ bool canonicalize_scene_features(Scene& scene, SceneFeatureCanonicalizationRepor
 
     for (const int node_index : active_nodes(scene)) {
         auto& node = scene.nodes[static_cast<std::size_t>(node_index)];
-        if (node.camera >= 0) {
+        // perspective cameras become UNIT cameras; the game's units have no orthographic ones
+        if (node.camera >= 0 && (static_cast<std::size_t>(node.camera) >= scene.cameras.size() ||
+                                 scene.cameras[static_cast<std::size_t>(node.camera)].type != CameraInfo::Type::Perspective)) {
             node.camera = -1;
             note(scene, report, static_cast<std::size_t>(node_index), "camera_ignored",
-                 "node " + std::to_string(node_index) + ": ignored active camera attachment");
+                 "node " + std::to_string(node_index) + ": ignored orthographic camera (UNITs carry perspective cameras)");
         }
         // Point and spot lights become UNIT lights; units carry no directional lights.
         if (node.light >= 0 && static_cast<std::size_t>(node.light) < scene.lights.size() &&

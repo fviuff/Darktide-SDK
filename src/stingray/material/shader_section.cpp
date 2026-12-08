@@ -7,7 +7,7 @@
 namespace dtglb::stingray::material {
 namespace {
 
-// Layout (game exe: shader resource load checks version 0x2b; shader_data and device_data readers):
+// Layout (game exe: shader resource load checks version 0x2d, material loader FUN_1402f4e60; shader_data and device_data readers):
 //   header (12 u32: version, name, contexts offset + count, conditions offset, default data offset,
 //   render config offset + count, shader_data offset + size, device_data offset + size)
 //   | contexts | condition bytecode | render config ids (u64) | shader_data | pad 4 | device_data | pad 4
@@ -210,7 +210,7 @@ bool decode_shader_section(const std::vector<std::uint8_t>& bytes, ShaderSection
     std::memcpy(h.data(), bytes.data(), sizeof(h));
     const auto [version, name, contexts_offset, contexts, conditions_offset, default_offset, render_config_offset,
                 render_configs, data_offset, data_size, device_offset, device_size] = h;
-    if (version != 0x2b) { error = "shader section version " + std::to_string(version) + " (expected 43)"; return false; }
+    if (version != 0x2d) { error = "shader section version " + std::to_string(version) + " (expected 45)"; return false; }
     const auto size = bytes.size();
     if (!(contexts_offset <= conditions_offset && conditions_offset <= render_config_offset &&
           render_config_offset <= size && data_offset <= size && data_size <= size - data_offset &&
@@ -277,11 +277,11 @@ bool decode_shader_library_group(const std::vector<std::uint8_t>& body, ShaderLi
     ShaderLibraryGroup g;
     Reader r{body, 0, body.size()};
     g.version = r.u32();
-    if (r.ok && g.version != 0x6a) { error = "shader library group version " + std::to_string(g.version) + " (expected 106)"; return false; }
+    if (r.ok && g.version != 0x6f) { error = "shader library group version " + std::to_string(g.version) + " (expected 111)"; return false; }
     g.libraries.resize(r.count(16));
     for (auto& library : g.libraries) {
         library.version = r.u32();
-        if (r.ok && library.version != 0x6a) { error = "shader library version " + std::to_string(library.version) + " (expected 106)"; return false; }
+        if (r.ok && library.version != 0x6f) { error = "shader library version " + std::to_string(library.version) + " (expected 111)"; return false; }
         read_shader_data(r, library.shader_data);
         library.records.resize(r.count(4));
         for (auto& list : library.records) list = r.words<5>();

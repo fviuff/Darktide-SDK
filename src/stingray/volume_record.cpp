@@ -33,7 +33,8 @@ double cross(const std::array<double, 2>& o, const std::array<double, 2>& p, con
 bool make_volume_record(VolumeShape shape, bool box_shape, std::vector<std::uint8_t>& record, std::string& error) {
     auto& outline = shape.outline;
     if (!(shape.top - shape.bottom > 1e-4)) { error = "the volume needs a height"; return false; }
-    for (std::size_t i = 0; i < outline.size() && outline.size() > 3;) {  // points on a straight edge add nothing
+    const bool given = !shape.triangles.empty();
+    for (std::size_t i = 0; !given && i < outline.size() && outline.size() > 3;) {  // points on a straight edge add nothing
         const auto n = outline.size();
         if (std::abs(cross(outline[(i + n - 1) % n], outline[i], outline[(i + 1) % n])) < 1e-10) outline.erase(outline.begin() + static_cast<std::ptrdiff_t>(i));
         else ++i;
@@ -42,11 +43,18 @@ bool make_volume_record(VolumeShape shape, bool box_shape, std::vector<std::uint
     double twice_area = 0.0;
     for (std::size_t i = 0; i < outline.size(); ++i)
         twice_area += outline[i][0] * outline[(i + 1) % outline.size()][1] - outline[(i + 1) % outline.size()][0] * outline[i][1];
-    if (twice_area < 0.0) std::reverse(outline.begin(), outline.end());
+    const auto n = static_cast<std::uint32_t>(outline.size());
+    std::vector<std::array<std::uint32_t, 3>> floor = shape.triangles;
+    for (const auto& t : floor)
+        for (const auto v : t)
+            if (v >= n) { error = "a floor triangle names point " + std::to_string(v) + " of " + std::to_string(n); return false; }
+    if (twice_area < 0.0) {
+        std::reverse(outline.begin(), outline.end());
+        for (auto& t : floor) t = {n - 1 - t[0], n - 1 - t[2], n - 1 - t[1]};  // the same triangles, wound the other way
+    }
     // ear clipping: n - 2 triangles over the outline's own points, like retail's: from the first point, each ear
     // {previous, point, next} cut off, then on with the point before it; a point that is no ear passes to the next
-    std::vector<std::array<std::uint32_t, 3>> floor;
-    std::vector<std::uint32_t> left(outline.size());
+    std::vector<std::uint32_t> left(given ? 0 : outline.size());
     std::iota(left.begin(), left.end(), 0u);
     std::size_t i = 0, tried = 0;
     while (left.size() > 3) {
@@ -69,7 +77,7 @@ bool make_volume_record(VolumeShape shape, bool box_shape, std::vector<std::uint
             i = (i + 1) % left.size();
         }
     }
-    floor.push_back({left[(i + 2) % 3], left[i % 3], left[(i + 1) % 3]});  // the last one from where the cutting stopped
+    if (!given) floor.push_back({left[(i + 2) % 3], left[i % 3], left[(i + 1) % 3]});  // the last one from where the cutting stopped
     const auto count = static_cast<std::uint32_t>(outline.size());
     float lo[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), static_cast<float>(shape.bottom)};
     float hi[3] = {-lo[0], -lo[1], static_cast<float>(shape.top)};
@@ -111,7 +119,7 @@ bool make_volume_record(VolumeShape shape, bool box_shape, std::vector<std::uint
     for (const auto& p : outline) { put(record, static_cast<float>(p[0])); put(record, static_cast<float>(p[1])); }
     for (std::size_t t = 0; t < floor.size(); ++t) {
         put(record, areas[t]);
-        for (const auto i : floor[t]) put(record, i);
+        for (const auto point : floor[t]) put(record, point);
     }
     if (box) { put<std::uint32_t>(record, 1); put<std::uint32_t>(record, 0); }
     return true;

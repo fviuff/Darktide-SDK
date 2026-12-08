@@ -32,6 +32,12 @@ struct SurfaceShaderSpec {
     float alpha_cutoff = 0.5f;
     bool double_sided = false;                   // no back-face culling; back faces see the flipped normal
     bool decal = false;                          // a projection decal (no shadow pass, double_sided unused)
+    bool decal_gear = false;                     // the decal lands only on characters and weapons, nothing else
+    // follows other body shapes like the game's player gear: the vertex stage moves each vertex by its WRAPDEFORM
+    // binding and the deform map the game sets on the material (<wrap_inputs>_wrap_deform_map, a texture of the
+    // shader, and float3 parameters <wrap_inputs>_wrap_deform_min / _max); wrap_inputs is "body" or "headgear"
+    bool wrap_deform = false;
+    std::string wrap_inputs;
 };
 
 // The complete HLSL every stage of the shader is compiled from (the author's code included as is).

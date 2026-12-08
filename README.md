@@ -81,7 +81,7 @@ Making a weapon or gear? Tick weapon or gear materials in the asset panel. Your 
 
 If you want to use a material that already exists in the game (or in your mod), set the material intent (active material panel) to use external material and type its resource path.
 
-For glass, water, holograms, glowing or pulsing surfaces, crystal, fur and the like, set the intent to game shader and pick one. It copies one of the game's own materials using that shader, and the panel lists everything that shader has, like the property editor in stingray:
+For glass, water, holograms, glowing or pulsing surfaces, crystal, fur and the like, set the intent to game shader and pick one. It copies one of the game's own materials using that shader, and the panel lists everything that shader has:
 
 - settings: tick the box in front of one to change it, then set the color or numbers. Unticked ones keep the game's value.
 - textures: every texture slot of the shader with a dropdown. Game's texture keeps what the game has in there, or pick one of the images of your own material (the one plugged into base color, the normal map, the orm or emission). So put your images into the normal principled setup first, then pick them here.
@@ -96,7 +96,7 @@ The weapon with coatings shader is what the game's own weapons use for weapon sk
 
 ### Your own shaders
 
-Want something none of the game's shaders do (a scrolling glow, a mask that cuts out holes, color that changes with height, time or the view angle)? Set the material intent to own shader and write the shader yourself, in HLSL like stingray's shader code:
+Want something none of the game's shaders do (a scrolling glow, a mask that cuts out holes, color that changes with height, time or the view angle)? Set the material intent to own shader and write the shader yourself, in HLSL:
 
 1. In the active material panel set the intent to own shader and press the new file button next to code. That makes a text with a starting shader, a `tint` parameter and a `color` texture.
 2. Open a text editor in blender (any area, switch it to text editor) and pick that text. Edit it there.
@@ -138,6 +138,7 @@ Tick Decal on an own shader and put that material on a box. In game the box pain
 - `i.uv` runs over the box's X and Z, `i.normal` is the normal of the surface it lands on.
 - only `base_color` and `opacity` count: `s.opacity` is how much of your color covers the surface (use your texture's alpha). The surface keeps its own bumps, roughness and shine.
 - make the box as deep as the bumps you want to cover, it only paints what's inside it.
+- tick On Characters and Weapons (under Decal) for the other way round: the box then paints only characters and weapons and leaves the level alone. That's for markings on gear: link the box to a weapon or a bone and it paints whatever armour or gun surface is inside it.
 
 From lua you place it like any unit, with Y into the surface, and `Unit.set_local_scale(unit, 1, Vector3(2, 2, 2))` makes it twice as big.
 
@@ -206,7 +207,7 @@ Unit.set_vector3_for_material(unit, "minion_outline", "outline_color", Vector3(1
 
 ## Flow (things that happen by themselves or on an event)
 
-Flow is the little node graph a unit carries, same idea as the flow editor in stingray. It's how game units start their effects when they spawn or hide a part when a script tells them to.
+Flow is the little node graph a unit carries. It's how game units start their effects when they spawn or hide a part when a script tells them to.
 
 1. In the flow panel click the + next to flow. That makes a flow for this asset with a unit spawned node already in it.
 2. Open a node editor (any editor area, switch its type to node editor) and pick darktide flow as the tree type at the top, then your flow.
@@ -297,7 +298,7 @@ Particle effects live on an empty. You can build one from scratch or start from 
 1. Only needed for importing the game's effects and looking at their textures: set game files extract in setup.
 2. Add an empty to your asset: mouse over the 3d view, shift+a > empty > plain axes. In the properties editor, object tab (the orange square), tick darktide particle effect.
 3. Either click the + next to the systems list for a new system (small sparks rising from a point), or type a game effect's resource path, e.g. `content/fx/particles/environment/brazier_01`, and click "Import".
-4. Edit it. It works like the stingray particle editor:
+4. Edit it:
    - an effect has one or more systems, each with its own max particles
    - channels are the numbers every particle carries (position, velocity, age, life, size...). 4 bytes is one number, 16 is a vector
    - initializers run when a particle is born: where it spawns (position sphere/box/cylinder), how fast it goes (velocity cone/box), random sizes and lifetimes (random float)...
@@ -437,7 +438,7 @@ A model rigged somewhere else has different bone names, different proportions an
 
 1. Import it, select the armature and meshes, "New Asset from Selection".
 2. Pick the preset like above.
-3. Click "Auto-map Bones". It pairs your bones with darktide bones from their names and the rig structure. Go through the list anyway. Hips, spine, neck, head, shoulders, arms, hands, fingers, legs and feet should all be paired. Fix wrong ones with the search field. Leave cloth/jiggle/weapon/helper bones empty, they get kept as extra bones that just follow their parent.
+3. Click "Auto-map Bones". It pairs your bones with darktide bones from their names and the rig structure. Go through the list anyway. Hips, spine, neck, head, shoulders, arms, hands, fingers, legs and feet should all be paired, as far as your rig has them (a chest piece without a head or legs fits fine, it needs the hips, some spine and both shoulders). Fix wrong ones with the search field. Leave cloth/jiggle/weapon/helper bones empty, they get kept as extra bones that just follow their parent.
 4. Click "Fit to Darktide Skeleton". It scales and poses the model onto the darktide rest pose, moves the meshes and shape keys with it, skins stuff that was just parented to a bone, and swaps in a new armature with the darktide names plus your extras. The old one gets hidden. Read the little report it gives you.
 5. Pose a few bones to check it looks right, then compile. Only weighted bones (gear) gets switched on after a fit so only bones your meshes actually use end up in the build.
 
@@ -485,6 +486,25 @@ Anything you link to a first person unit (the arms or a held item) needs the wea
 ```lua
 Unit.set_shader_pass_flag_for_meshes_in_unit_and_childs(unit, "custom_fov", true)
 ```
+
+### Following the body shape (female bodies, faces)
+
+The game has one set of armour for everyone. Female characters wear the same pieces, the game just bends them onto the female body while drawing. Head gear works the same way, it gets bent to fit each face (male faces too). For that every piece is tied to a simple hidden body (or head) that the game knows how each body type and face changes.
+
+Your own gear can do the same: in the active material panel set follows the body to body (armour, coats, belts), head (helmets, hats, masks) or ogryn head. That's it, the compiler ties every mesh with that material to the right hidden body when you build. Model it on the normal (male) human body, the game moves it from there.
+
+- It works with generated materials and own shaders. Game shaders get the tie too, but only the game's own gear shaders actually bend.
+- See-through (blend) materials can't do it, use alpha clip instead.
+- The game does the bending itself when your piece is worn as an item (see replacing the game's own units below). If you link it to a character yourself, give it the shape the same way the game does, for example the female body:
+
+```lua
+local items = require("scripts/backend/master_items").get_cached()
+local VisualLoadoutCustomization = require("scripts/extension_systems/visual_loadout/utilities/visual_loadout_customization")
+VisualLoadoutCustomization.apply_material_override_item(unit, unit, false,
+    "content/items/material_overrides/player_wrap_deform/wrap_deform_human_body_female", false, items)
+```
+
+For a face it's the head gear item in that face's `deform_override_items` (the character's `slot_body_face` item). The female body's shape only gets loaded with female characters.
 
 ## Replacing the game's own units
 
@@ -597,7 +617,6 @@ I haven't tested this, I asked a llm, dont trust me.
 - Shape keys get baked. The game has no shape keys at all, so that won't change.
 - Only one uv map really gets used for the textures in a material.
 - No cloth simulation (the game has none). Dangle bones are the substitute.
-- Auto-map needs an actual head bone. On rigs without one, check the head row before fitting.
 - gltf extras like clearcoat, sheen and transmission are approximated with plain pbr.
 
 ## Common stuff

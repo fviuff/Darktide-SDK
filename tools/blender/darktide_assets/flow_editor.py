@@ -1,4 +1,4 @@
-"""Darktide unit flow as a Blender node tree ("Darktide Flow" in the node editor), like Stingray's flow editor.
+"""Darktide unit flow as a Blender node tree ("Darktide Flow" in the node editor).
 Node types, inputs, outputs and events come from flow_schema.json (compiler --flow-schema). Yellow sockets are
 events (what happens when), the others carry values. A unit input left open means the unit itself.
 At export the tree becomes the unit's flow description (the compiler builds the game's flow graph from it)."""

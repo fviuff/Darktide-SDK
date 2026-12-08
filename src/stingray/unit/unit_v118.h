@@ -12,7 +12,7 @@
 
 namespace dtglb::stingray::unit {
 struct WriteOptions {
-    // Cooked UNIT identity. Empty writes the raw v115 body, primarily for corpus tests.
+    // Cooked UNIT identity. Empty writes the raw v118 body, primarily for corpus tests.
     std::string resource_name;
     bool cooked_envelope = true;
 
@@ -23,6 +23,9 @@ struct WriteOptions {
     std::vector<std::pair<std::string, std::string>> material_bindings;
     // Optional pre-lowered material slot for each primitive. Empty computes slots from source indices.
     std::vector<std::string> primitive_material_slots;
+    // Primitives of one node (with the same skin and vertex layout) become one mesh with a batch per material, as
+    // Stingray's compiler writes a multi-material mesh; otherwise each primitive is a mesh of its own.
+    bool multi_material_meshes = false;
 
     // Optional external BONES resource referenced by the UNIT footer.
     std::string skeleton_resource;
@@ -52,8 +55,8 @@ struct WriteOptions {
     std::uint32_t mesh_flags = 0x000c2003u;
 };
 
-bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error,
+bool build_unit_v118(const Scene& scene, UnitResource& out, std::string& error,
                     const WriteOptions& options = {});
-bool write_unit_v115(const Scene& scene, const std::filesystem::path& path,
+bool write_unit_v118(const Scene& scene, const std::filesystem::path& path,
                      std::string& error, const WriteOptions& options = {});
 }

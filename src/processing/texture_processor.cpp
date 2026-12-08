@@ -789,9 +789,10 @@ bool canonicalize_vertex_colors(Scene& scene, bool automatic_materials,
         if (automatic_materials && primitive.material >= 0 &&
             static_cast<std::size_t>(primitive.material) < scene.materials.size() &&
             scene.materials[static_cast<std::size_t>(primitive.material)].intent == MaterialInfo::Intent::External) {
-            error = "primitive " + std::to_string(i) +
-                ": external material with COLOR attributes cannot be lowered: the current UNIT vertex profile has no color stream, and its tint cannot be baked into an external MATERIAL; use generated material intent or remove the colors";
-            return false;
+            // a game material reads the colour from the mesh's colour stream as the game's own meshes carry it
+            if (has_higher) { remove_sets(primitive, false); report.changed = report.higher_set_drop = true; }
+            primitive.vertex_color_stream = has_color0;
+            continue;
         }
         if (!automatic_materials) {
             remove_sets(primitive, true); report.changed = report.explicit_drop = true; report.diagnostics.push_back("primitive " + std::to_string(i) + ": dropped vertex colors for explicit material approximation"); continue;

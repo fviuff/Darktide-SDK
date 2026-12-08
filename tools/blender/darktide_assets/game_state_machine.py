@@ -96,7 +96,7 @@ def read(blob):
 
 
 def unit_state_machine(folder, resource):
-    """The resource path of the state machine a game unit carries (empty when it has none)."""
+    """The state machine a game unit carries, as "#<16 hex>" (its resource name hash; empty when it has none)."""
     from .game_unit import read_unit_tail
     stem = "%016x" % _murmur64(resource)
     path = os.path.join(folder, stem + ".unit")
@@ -117,7 +117,8 @@ def load(folder, resource):
         if not machine:
             raise ValueError(resource + " has no state machine of its own (the game may set one from its scripts; "
                              "type that state machine's path instead)")
-    path = os.path.join(folder, "%016x.state_machine" % _murmur64(machine))
+    stem = machine[1:] if machine.startswith("#") else "%016x" % _murmur64(machine)
+    path = os.path.join(folder, stem + ".state_machine")
     if not os.path.isfile(path):
         raise ValueError(machine + " is not in the extract folder; extract the state_machine type with limn too")
     with open(path, "rb") as source:

@@ -259,9 +259,10 @@ bool make_shader_data(const std::vector<std::array<std::vector<std::uint8_t>, 6>
                     b.Type == D3D_SIT_UAV_RWBYTEADDRESS || b.Type == D3D_SIT_UAV_APPEND_STRUCTURED ||
                     b.Type == D3D_SIT_UAV_CONSUME_STRUCTURED || b.Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
                 // type: kind (0 constant buffer, 1 global constant buffer, 3 texture, 4 structured buffer, 5 RW
-                // buffer, 6 byte address buffer, 7 RW byte address buffer) | 0x100 for the engine's global_ ones |
-                // the texture's dimension or the buffer's element stride << 16
+                // buffer, 6 byte address buffer, 7 RW byte address buffer) | 0x100 for the engine's bindless arrays
+                // (__GLOBAL__ names) | the texture's dimension or the buffer's element stride << 16
                 const bool global = name.substr(0, 7) == "global_";
+                const bool bindless_array = name.substr(0, 10) == "__GLOBAL__";
                 std::uint32_t type = 0;
                 const auto unknown = [&] {
                     error = std::string("shader resource ") + b.Name + " is of a kind the game's shaders don't use (type " +
@@ -289,7 +290,7 @@ bool make_shader_data(const std::vector<std::array<std::vector<std::uint8_t>, 6>
                 case D3D_SIT_UAV_RWBYTEADDRESS: type = 7; break;
                 default: return unknown();
                 }
-                if (global) type |= 0x100;
+                if (bindless_array) type |= 0x100;
                 const auto id = id32(name);
                 auto found = std::find_if(out.resources.begin(), out.resources.end(),
                                           [&](const auto& r) { return r[0] == id && r[1] == type; });

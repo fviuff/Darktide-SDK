@@ -579,7 +579,7 @@ _TEXTURE_SOURCES = (
 
 
 class DarktideShaderValue(bpy.types.PropertyGroup):
-    """One setting of a game shader, like a row of the Stingray property editor."""
+    """One setting of a game shader."""
     floats: IntProperty(default=1, min=1, max=4)
     is_color: BoolProperty(default=False)
     changed: BoolProperty(name="Change", default=False,
@@ -653,7 +653,7 @@ def own_shader_extras(settings, material_name):
     if settings.own_clip:
         extras["alpha_clip"] = settings.own_cutoff
     if settings.own_decal:
-        extras["decal"] = True
+        extras["decal"] = "gear" if settings.own_decal_gear else True
     return extras
 
 
@@ -732,6 +732,9 @@ class DarktideMaterialSettings(bpy.types.PropertyGroup):
     own_decal: BoolProperty(name="Decal", default=False,
                             description="Paint the code's colour onto whatever is inside the mesh's box, projected along "
                                         "its Y axis, like the game's blood and scorch marks (use a box mesh)")
+    own_decal_gear: BoolProperty(name="On Characters and Weapons", default=False,
+                                 description="The decal lands only on characters and weapons inside its box (gear "
+                                             "markings), instead of only on the level")
     game_shader: EnumProperty(name="Shader", items=_game_shader_items,
                               update=lambda self, context: _shader_rows(self),
                               description="Game shader to copy; its settings and texture slots are listed below")
@@ -757,15 +760,45 @@ class DarktideMaterialSettings(bpy.types.PropertyGroup):
         description="Show the back faces too (leaves, cloth, cards, flat signs). They are added as extra triangles, "
                     "so only tick it where it's needed",
     )
+    follows_body: EnumProperty(name="Follows the body", default="none", items=[
+        ("none", "No", "Keeps its shape on every character"),
+        ("body", "Body", "Player gear on the body (armour, coats, belts): bends onto female bodies like the game's own"),
+        ("head", "Head", "Human head gear (helmets, hats, masks): fits each face like the game's own"),
+        ("ogryn_head", "Ogryn head", "Ogryn head gear: fits each ogryn face like the game's own"),
+    ], description="Follow the player's body shape like the game's gear does: the game reshapes it for female "
+                   "bodies and for each face, and a mod can hand it other shapes the same way")
     surface: EnumProperty(name="Surface response", default="default", items=[
-        ("default", "Default", "Default material surface context"),
-        ("metal_solid", "Solid metal", "Solid metal surface context"),
-        ("metal_sheet", "Sheet metal", "Sheet metal surface context"),
-        ("cloth", "Cloth", "Cloth surface context"),
-        ("concrete", "Concrete", "Concrete surface context"),
-        ("brick", "Brick", "Brick surface context"),
-        ("bone", "Bone", "Bone surface context"),
-        ("plastic", "Plastic", "Plastic surface context"),
+        ("default", "Default", "How hits, footsteps and decals react: default"),
+        ("bone", "Bone", "How hits, footsteps and decals react: bone"),
+        ("brick", "Brick", "How hits, footsteps and decals react: brick"),
+        ("cloth", "Cloth", "How hits, footsteps and decals react: cloth"),
+        ("concrete", "Concrete", "How hits, footsteps and decals react: concrete"),
+        ("cryptic_shield", "Cryptic shield", "How hits, footsteps and decals react: cryptic shield"),
+        ("dead_body", "Dead body", "How hits, footsteps and decals react: dead body"),
+        ("dirt", "Dirt", "How hits, footsteps and decals react: dirt"),
+        ("dirt_gravel", "Dirt gravel", "How hits, footsteps and decals react: dirt gravel"),
+        ("dirt_mud", "Dirt mud", "How hits, footsteps and decals react: dirt mud"),
+        ("dirt_sand", "Dirt sand", "How hits, footsteps and decals react: dirt sand"),
+        ("dirt_soil", "Dirt soil", "How hits, footsteps and decals react: dirt soil"),
+        ("dirt_trash", "Dirt trash", "How hits, footsteps and decals react: dirt trash"),
+        ("glass_breakable", "Glass breakable", "How hits, footsteps and decals react: glass breakable"),
+        ("glass_unbreakable", "Glass unbreakable", "How hits, footsteps and decals react: glass unbreakable"),
+        ("ice_solid", "Ice solid", "How hits, footsteps and decals react: ice solid"),
+        ("metal_catwalk", "Metal catwalk", "How hits, footsteps and decals react: metal catwalk"),
+        ("metal_sheet", "Metal sheet", "How hits, footsteps and decals react: metal sheet"),
+        ("metal_solid", "Metal solid", "How hits, footsteps and decals react: metal solid"),
+        ("nurgle_flesh", "Nurgle flesh", "How hits, footsteps and decals react: nurgle flesh"),
+        ("plastic", "Plastic", "How hits, footsteps and decals react: plastic"),
+        ("psychic_shield", "Psychic shield", "How hits, footsteps and decals react: psychic shield"),
+        ("rock", "Rock", "How hits, footsteps and decals react: rock"),
+        ("snow", "Snow", "How hits, footsteps and decals react: snow"),
+        ("snow_frosty", "Snow frosty", "How hits, footsteps and decals react: snow frosty"),
+        ("vegetation", "Vegetation", "How hits, footsteps and decals react: vegetation"),
+        ("void_shell", "Void shell", "How hits, footsteps and decals react: void shell"),
+        ("water_deep", "Water deep", "How hits, footsteps and decals react: water deep"),
+        ("water_puddle", "Water puddle", "How hits, footsteps and decals react: water puddle"),
+        ("wood_plywood", "Wood plywood", "How hits, footsteps and decals react: wood plywood"),
+        ("wood_solid", "Wood solid", "How hits, footsteps and decals react: wood solid"),
     ])
 
 

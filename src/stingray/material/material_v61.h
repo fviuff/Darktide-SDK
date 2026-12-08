@@ -8,10 +8,10 @@
 
 namespace dtglb::stingray::material {
 
-constexpr std::uint32_t kMaterialVersion = 61;
+constexpr std::uint32_t kMaterialVersion = 68;  // the v61 payload layout; retail streams carry 68
 constexpr std::uint32_t kMaterialPayloadOffset = 28;
 constexpr std::uint32_t kAbsentSectionOffset = 0xffffffffu;
-constexpr std::size_t kMaterialHeaderBytes = 68;
+constexpr std::size_t kMaterialHeaderPrefixBytes = 38;  // the stream path body follows, its size at +29
 constexpr std::uint32_t kSurfaceMaterialContextHash = 0x0254a04bu;
 
 struct TextureBinding {

@@ -550,10 +550,20 @@ def _lateral_pair(targets):
     return None
 
 
+# the top of the body the fit stands the rig up by: the head, else the highest mapped neck or spine bone
+UP_CHAIN = ("j_head", "j_neck", "j_spine2", "j_spine1", "j_spine")
+
+
+def _up_bone(targets):
+    return next((name for name in UP_CHAIN if name in targets), None)
+
+
 def missing_required(targets):
     """Names of required fit bones that no row maps to."""
     targets = set(targets)
-    missing = [name for name in ("j_hips", "j_head") if name not in targets]
+    missing = [] if "j_hips" in targets else ["j_hips"]
+    if _up_bone(targets) is None:
+        missing.append("head (or neck or spine)")
     if _lateral_pair(targets) is None:
         missing.append("left+right shoulder (or upper arm)")
     return missing
@@ -698,13 +708,14 @@ def fit_plan(identity, arm, rows):
     for source, target in sorted(mapping.items(), key=lambda kv: (depth[kv[0]], kv[0])):
         src_of.setdefault(target, source)
 
-    # 1. Global similarity from pelvis->head and the left/right shoulder axis.
-    hips_s, head_s = head_w[src_of["j_hips"]], head_w[src_of["j_head"]]
+    # 1. Global similarity from pelvis->head (or the highest neck/spine bone) and the left/right shoulder axis.
+    top = _up_bone(src_of)
+    hips_s, head_s = head_w[src_of["j_hips"]], head_w[src_of[top]]
     left_key, right_key = _lateral_pair(src_of)
     if (head_s - hips_s).length < 1e-6:
-        raise ValueError("The mapped hips and head bones coincide in the source rig")
+        raise ValueError("The mapped hips and %s bones coincide in the source rig" % top)
     up_s = _unit(head_s - hips_s)
-    up_t = _unit(ref_pos["j_head"] - ref_pos["j_hips"])
+    up_t = _unit(ref_pos[top] - ref_pos["j_hips"])
     lat_s = head_w[src_of[left_key]] - head_w[src_of[right_key]]
     lat_t = ref_pos[left_key] - ref_pos[right_key]
     lat_s = _unit(lat_s - up_s * lat_s.dot(up_s), (1, 0, 0))
@@ -712,10 +723,11 @@ def fit_plan(identity, arm, rows):
     frame_s = Matrix((lat_s, up_s.cross(lat_s).normalized(), up_s)).transposed()
     frame_t = Matrix((lat_t, up_t.cross(lat_t).normalized(), up_t)).transposed()
     rot0 = frame_t @ frame_s.transposed()
-    scale0 = (ref_pos["j_head"] - ref_pos["j_hips"]).length / (head_s - hips_s).length
+    scale0 = (ref_pos[top] - ref_pos["j_hips"]).length / (head_s - hips_s).length
     keep_proportions = identity.fit_keep_proportions
-    if keep_proportions:
+    if keep_proportions or top != "j_head":
         # the scale that changes every mapped segment least: geometric mean of Darktide length / source length
+        # (also without a head: a short hips to spine span alone sizes the rig badly)
         logs = []
         by_name = {b.name: b for b in bones}
         for source, target in mapping.items():
@@ -734,7 +746,7 @@ def fit_plan(identity, arm, rows):
     similarity = rot0 * scale0
     q = {name: rot0 @ (p * scale0) + trans0 for name, p in head_w.items()}
     if scale0 < 0.5 or scale0 > 2.0:
-        warnings.append("Source rig is %.3gx the Darktide size (pelvis-to-head); rescaled." % (1.0 / scale0))
+        warnings.append("Source rig is %.3gx the Darktide size (pelvis to %s); rescaled." % (1.0 / scale0, top))
     lateral_dot = (rot0 @ (head_w[src_of[left_key]] - head_w[src_of[right_key]]).normalized()).dot(lat_t)
     if lateral_dot < 0.9:
         warnings.append("Left/right shoulder axis only aligns to %.2f; check the L/R rows." % lateral_dot)

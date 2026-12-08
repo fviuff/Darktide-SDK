@@ -58,6 +58,11 @@ struct Primitive {
     int collision_instance = -1;
     int material = -1;
     int mode = 4;
+    // COLOR_0 goes into the mesh as its colour stream (a game material reads it there)
+    bool vertex_color_stream = false;
+    // the material follows other body shapes: the mesh carries its WRAPDEFORM binding to this cage
+    // (stingray/unit/wrap_deform.h WrapCage: 0 none, 1 body, 2 head, 3 ogryn head)
+    std::uint8_t wrap_deform = 0;
 
     // Local-space glTF attributes converted only to Stingray's basis. These are retained
     // for skinning, morphs, animation, collision and future non-baked node emission.
@@ -100,6 +105,9 @@ struct MaterialInfo {
     std::string surface_material = "default";
     // Generated: use the game's weapon shaders (basic_weapon...), which level decals such as snow skip.
     bool weapon = false;
+    // follows other body shapes (female bodies, each face's head) like the game's player gear: the cage its meshes
+    // bind to (stingray/unit/wrap_deform.h WrapCage), and the shader reads that cage's deform inputs
+    std::uint8_t wrap_deform = 0;
     std::string donor_family;
     std::string donor_stream_path;
     std::map<std::string, float> donor_variable_overrides;
@@ -116,6 +124,7 @@ struct MaterialInfo {
     std::set<std::string> shader_runtime_textures;  // of shader_textures: replaced by mods in game
     float shader_alpha_clip = -1.0f;
     bool shader_decal = false;  // the code draws as a projection decal from the mesh's box
+    bool shader_decal_gear = false;  // that decal lands only on characters and weapons
     // Retail shader provider/parent material hash -> stream file, shipped as owned copies.
     std::map<std::uint64_t, std::string> shader_streams;
     std::array<float, 4> base_color{1, 1, 1, 1};
@@ -329,6 +338,7 @@ struct AnimationInfo {
     std::uint64_t source_channel_count = 0;
     std::uint64_t dropped_pointer_channel_count = 0;
     std::vector<AnimationTrack> tracks;
+    std::vector<std::pair<float, std::string>> triggers;  // events the clip sends at their time {time, name}
 };
 
 struct SourceFeatureInventory {

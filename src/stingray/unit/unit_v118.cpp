@@ -1,7 +1,7 @@
 #include "stingray/resource_name.h"
 #include "stingray/bones/bone_identity.h"
 #include "stingray/unit/unit_identity.h"
-#include "stingray/unit/unit_v115.h"
+#include "stingray/unit/unit_v118.h"
 #include "stingray/physics/authored_physics.h"
 #include "stingray/binary_writer.h"
 #include "stingray/cooked_resource.h"
@@ -11,6 +11,7 @@
 #include "stingray/flow/flow_authoring.h"
 #include "stingray/flow/flow_resource.h"
 #include "stingray/unit/script_data.h"
+#include "stingray/unit/wrap_deform.h"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +29,7 @@
 namespace dtglb::stingray::unit {
 namespace {
 
-constexpr std::uint32_t kUnitVersion = 0x73u;
+constexpr std::uint32_t kUnitVersion = 0x76u;
 constexpr std::uint32_t kMeshGeometryVersion = 1u;
 constexpr std::uint32_t kSimpleStaticRenderFlags = 0x000c2003u;
 constexpr std::uint32_t kMeshObjectKind = 3u;
@@ -37,6 +38,7 @@ constexpr std::uint32_t kMaxStaticTexcoordSet = 6u;
 // LOD object word after the flags: Darktide-only, 0 or 1 in the game's units (0 in 65% of them).
 constexpr std::uint32_t kLodObjectX = 0u;
 constexpr std::size_t kMaxSceneNodes = 65535u;
+constexpr std::uint32_t kNoNode = 0xffffffffu;  // a source node or mesh without a SceneGraph node
 
 std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
     std::uint32_t value = 0;
@@ -391,6 +393,38 @@ bool build_packed_geometry(const Primitive& p, PackedGeometry& packed, std::stri
     };
     for (std::uint32_t set = 0; set < uv_count; ++set) packed.channels.push_back({5u, 15u, set, 3u + set});
     if (skinned) { packed.channels.push_back({8u, 17u, 0u, uv_base}); packed.channels.push_back({7u, 19u, 0u, uv_base + 1u}); }
+    // vertex colour: four normalised bytes stored blue, green, red, alpha
+    if (const auto* color = p.vertex_color_stream ? find_channel(local, VertexChannel::Semantic::Color, 0) : nullptr; color && color->components >= 3 &&
+        finite_channel(*color, vertices, color->components)) {
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(static_cast<std::size_t>(vertices) * 4);
+        const auto unorm = [](float v) { return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+        for (std::uint32_t i = 0; i < vertices; ++i) {
+            const auto base = static_cast<std::size_t>(i) * color->components;
+            bytes.push_back(unorm(color->values[base + 2]));
+            bytes.push_back(unorm(color->values[base + 1]));
+            bytes.push_back(unorm(color->values[base]));
+            bytes.push_back(color->components > 3 ? unorm(color->values[base + 3]) : 255);
+        }
+        packed.channels.push_back({6u, 18u, 0u, static_cast<std::uint32_t>(packed.streams.size())});
+        packed.streams.push_back(std::move(bytes));
+        packed.strides.push_back(4u);
+    }
+    // wrap deform: each vertex tied to its cage by where it sits on the character (the world-baked positions)
+    if (p.wrap_deform) {
+        const auto* world = find_channel(p, VertexChannel::Semantic::Position);
+        if (!world || !finite_channel(*world, vertices, 3)) { error = "wrap deform needs finite positions"; return false; }
+        std::vector<std::array<float, 3>> at(vertices);
+        for (std::uint32_t i = 0; i < vertices; ++i) {
+            const Vec3 v = row3(*world, i);
+            at[i] = {v.x, v.y, v.z};
+        }
+        std::vector<std::uint8_t> bytes;
+        if (!wrap_deform_stream(static_cast<WrapCage>(p.wrap_deform), at, bytes, error)) return false;
+        packed.channels.push_back({kWrapDeformComponent, kWrapDeformType, 0u, static_cast<std::uint32_t>(packed.streams.size())});
+        packed.streams.push_back(std::move(bytes));
+        packed.strides.push_back(8u);
+    }
     return true;
 }
 
@@ -419,7 +453,9 @@ std::array<float, 10> bounds10(const Primitive& p, bool skinned = false) {
     return out;
 }
 
-bool write_mesh_geometry(BinaryWriter& w, const Primitive& p, const std::string& material_slot, std::string& error, bool skinned) {
+// batches: {material slot, triangles} in index order (one batch: the whole primitive)
+bool write_mesh_geometry(BinaryWriter& w, const Primitive& p, const std::vector<std::pair<std::string, std::uint32_t>>& batches,
+                         std::string& error, bool skinned) {
     PackedGeometry packed;
     if (!build_packed_geometry(p, packed, error, skinned)) return false;
 
@@ -454,15 +490,25 @@ bool write_mesh_geometry(BinaryWriter& w, const Primitive& p, const std::string&
     }
     w.blob(index_bytes);
 
-    w.u32(1);
-    w.u32(0);
-    w.u32(0);
-    w.u32(static_cast<std::uint32_t>(p.indices.size() / 3));
-    w.u32(0);
+    // batches {index into the geometry's material list, first triangle, triangles, bone set}; then the bounds and the
+    // material list (slot names, each once)
+    std::vector<std::string> slots;
+    w.u32(static_cast<std::uint32_t>(batches.size()));
+    std::uint32_t first = 0;
+    for (const auto& [slot, triangles] : batches) {
+        auto at = std::find(slots.begin(), slots.end(), slot);
+        if (at == slots.end()) at = slots.insert(slots.end(), slot);
+        w.u32(static_cast<std::uint32_t>(at - slots.begin()));
+        w.u32(first);
+        w.u32(triangles);
+        w.u32(0);
+        first += triangles;
+    }
+    if (first * 3 != p.indices.size()) { error = "mesh batches don't cover its triangles"; return false; }
     for (float value : bounds10(p, skinned)) w.f32(value);
 
-    w.u32(1);
-    w.u32(id32_from_id64(material_slot));
+    w.u32(static_cast<std::uint32_t>(slots.size()));
+    for (const auto& slot : slots) w.u32(name_id32(slot));
     w.u32(0);
     return true;
 }
@@ -720,6 +766,35 @@ bool localize_to_node(const Primitive& source, const Matrix4& world, Primitive& 
     return true;
 }
 
+// a node's world frame without its scale; false when an axis has none
+bool unscaled_frame(const Scene& scene, std::size_t node, Matrix4& out) {
+    out = scene.nodes[node].world_stingray;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float length = std::sqrt(out[axis * 4] * out[axis * 4] + out[axis * 4 + 1] * out[axis * 4 + 1] +
+                                       out[axis * 4 + 2] * out[axis * 4 + 2]);
+        if (!(length > 1e-8f)) return false;
+        for (int row = 0; row < 3; ++row) out[axis * 4 + row] /= length;
+    }
+    return true;
+}
+
+// whether the scene's nodes are written as the unit's SceneGraph (else the meshes hang on the root alone)
+bool authored_scene_graph(const Scene& scene, const std::vector<std::size_t>& primitive_skins) {
+    const bool has_skinned_source = std::any_of(primitive_skins.begin(), primitive_skins.end(),
+        [](std::size_t skin) { return skin != static_cast<std::size_t>(-1); });
+    return !(scene.source_features.node_count <= 1 && scene.source_features.parent_edge_count == 0 &&
+             !has_skinned_source && scene.asset_definition.node_bodies.empty());
+}
+
+// whether the unit gets a root node of its own above the scene; in Stingray layout a single scene root is the unit's root
+bool adds_root(const Scene& scene, const std::vector<std::size_t>& primitive_skins, bool stingray_layout) {
+    if (!stingray_layout || !authored_scene_graph(scene, primitive_skins)) return true;
+    std::vector<int> order, parents;
+    std::string ignored;
+    if (!collect_active_node_order(scene, order, parents, ignored) || order.empty()) return true;
+    return std::count_if(order.begin(), order.end(), [&](int n) { return parents[static_cast<std::size_t>(n)] < 0; }) != 1;
+}
+
 bool build_scene_graph(const Scene& scene,
                        std::uint32_t root_name_hash,
                        const std::vector<std::uint32_t>& mesh_name_hashes,
@@ -728,18 +803,40 @@ bool build_scene_graph(const Scene& scene,
                        std::vector<SceneGraphNode>& nodes,
                        std::vector<std::uint32_t>& source_node_refs,
                        std::vector<std::uint32_t>& renderer_node_refs,
-                       std::string& error) {
+                       std::string& error,
+                       bool stingray_layout = false) {
     const auto identity = identity_matrix();
     const std::array<float, 9> identity_rotation{1,0,0, 0,1,0, 0,0,1};
     const std::array<float, 3> zero{0,0,0};
     const std::array<float, 3> one{1,1,1};
     nodes.clear();
-    nodes.push_back({identity_rotation, zero, one, identity, 0, 0, root_name_hash});
-    source_node_refs.assign(scene.nodes.size(), 0);
-    renderer_node_refs.assign(scene.primitives.size(), 0);
+    source_node_refs.assign(scene.nodes.size(), kNoNode);
+    renderer_node_refs.assign(scene.primitives.size(), kNoNode);
+    // Stingray layout (as Fatshark's unit compiler): a single scene root is the unit's root, and a mesh named after its
+    // own node is drawn on that node instead of a renderer node of its own
+    std::vector<int> order;
+    std::vector<int> parent_source;
+    const bool has_skinned_source = std::any_of(primitive_skins.begin(), primitive_skins.end(),
+        [](std::size_t skin) { return skin != static_cast<std::size_t>(-1); });
+    const bool authored = authored_scene_graph(scene, primitive_skins);
+    if (authored && !collect_active_node_order(scene, order, parent_source, error)) return false;
+    const bool own_root = adds_root(scene, primitive_skins, stingray_layout);
+    std::vector<bool> on_node(scene.primitives.size(), false);
+    if (stingray_layout)
+        for (std::size_t i = 0; i < scene.primitives.size(); ++i) {
+            const int node = scene.primitives[i].source_node;
+            const bool skinned = primitive_skins[i] != static_cast<std::size_t>(-1);
+            on_node[i] = authored && node >= 0 && static_cast<std::size_t>(node) < scene.nodes.size() &&
+                name_id32(scene.nodes[static_cast<std::size_t>(node)].name) == mesh_name_hashes[i] &&
+                (skinned || rigid_render_binding(scene, i, primitive_skins) == node);
+        }
+    if (own_root) nodes.push_back({identity_rotation, zero, one, identity, 0, 0, root_name_hash});
 
-    std::set<std::uint32_t> hashes{root_name_hash};
-    for (const auto mesh_name_hash : mesh_name_hashes) {
+    std::set<std::uint32_t> hashes;
+    if (own_root) hashes.insert(root_name_hash);
+    for (std::size_t m = 0; m < mesh_name_hashes.size(); ++m) {
+        if (on_node[m]) continue;
+        const auto mesh_name_hash = mesh_name_hashes[m];
         if (!hashes.insert(mesh_name_hash).second) {
             error = "static renderer mesh name hash collides with another UNIT node";
             return false;
@@ -756,6 +853,10 @@ bool build_scene_graph(const Scene& scene,
         }
         for (std::size_t i = 0; i < scene.primitives.size(); ++i) {
             const auto& primitive = scene.primitives[i];
+            if (on_node[i]) {
+                renderer_node_refs[i] = source_node_refs[static_cast<std::size_t>(primitive.source_node)];
+                continue;
+            }
             const bool skinned = primitive_skins[i] != static_cast<std::size_t>(-1);
             const bool world_baked_rigid_skin = skinned && primitive_skins[i] < scene.skins.size() &&
                 scene.skins[primitive_skins[i]].name == "__rigid_animation_skin";
@@ -767,7 +868,7 @@ bool build_scene_graph(const Scene& scene,
             std::uint16_t parent_index = 0;
             if (binding >= 0) {
                 if (static_cast<std::size_t>(binding) >= source_node_refs.size() ||
-                    source_node_refs[static_cast<std::size_t>(binding)] == 0) {
+                    source_node_refs[static_cast<std::size_t>(binding)] == kNoNode) {
                     error = "renderer node binding is not present in the active authored SceneGraph";
                     return false;
                 }
@@ -784,13 +885,8 @@ bool build_scene_graph(const Scene& scene,
         return true;
     };
 
-    const bool has_skinned_source = std::any_of(primitive_skins.begin(), primitive_skins.end(),
-        [](std::size_t skin) { return skin != static_cast<std::size_t>(-1); });
-    if (scene.source_features.node_count <= 1 && scene.source_features.parent_edge_count == 0 && !has_skinned_source && scene.asset_definition.node_bodies.empty()) return append_renderer_nodes();
+    if (!authored) return append_renderer_nodes();
 
-    std::vector<int> order;
-    std::vector<int> parent_source;
-    if (!collect_active_node_order(scene, order, parent_source, error)) return false;
     const std::size_t reference_base = nodes.size();
     if (reference_base + order.size() + scene.primitives.size() > kMaxSceneNodes) {
         error = "authored UNIT scene graph exceeds the 16-bit node limit";
@@ -810,8 +906,10 @@ bool build_scene_graph(const Scene& scene,
             stable_indices.push_back(static_cast<std::size_t>(source_index));
         }
     }
-    auto reserved_hashes = mesh_name_hashes;
-    reserved_hashes.push_back(root_name_hash);
+    std::vector<std::uint32_t> reserved_hashes;
+    for (std::size_t m = 0; m < mesh_name_hashes.size(); ++m)
+        if (!on_node[m]) reserved_hashes.push_back(mesh_name_hashes[m]);
+    if (own_root) reserved_hashes.push_back(root_name_hash);
     for (const auto& [source_index, joint_hash] : joint_name_hashes) {
         (void)source_index;
         reserved_hashes.push_back(joint_hash);
@@ -838,7 +936,11 @@ bool build_scene_graph(const Scene& scene,
         if (!decompose_scene_matrix(source.local_stingray, "GLB node '" + source.name + "'",
                                     node.rotation, node.position, node.scale, error)) return false;
         const int parent = parent_source[static_cast<std::size_t>(source_index)];
-        if (parent < 0) {
+        if (parent < 0 && !own_root) {
+            node.parent_type = 0;
+            node.parent_index = 0;
+            node.world = source.local_stingray;
+        } else if (parent < 0) {
             node.parent_type = 1;
             node.parent_index = 0;
             node.world = source.local_stingray;
@@ -872,7 +974,7 @@ bool build_scene_graph(const Scene& scene,
             if (primitive_skins[i] == static_cast<std::size_t>(-1)) continue;
             const int source_node = scene.primitives[i].source_node;
             if (source_node < 0 || static_cast<std::size_t>(source_node) >= source_node_refs.size() ||
-                source_node_refs[static_cast<std::size_t>(source_node)] == 0) {
+                source_node_refs[static_cast<std::size_t>(source_node)] == kNoNode) {
                 error = "skinned primitive source node is not present in the active authored SceneGraph";
                 return false;
             }
@@ -890,12 +992,14 @@ bool write_scene_graph(BinaryWriter& w,
                        std::vector<std::uint32_t>& source_node_refs,
                        std::vector<std::uint32_t>& renderer_node_refs,
                        std::vector<std::uint32_t>& source_node_hashes,
-                       std::string& error) {
+                       std::string& error,
+                       bool stingray_layout) {
     std::vector<SceneGraphNode> nodes;
-    if (!build_scene_graph(scene, root_name_hash, mesh_name_hashes, joint_name_hashes, primitive_skins, nodes, source_node_refs, renderer_node_refs, error)) return false;
+    if (!build_scene_graph(scene, root_name_hash, mesh_name_hashes, joint_name_hashes, primitive_skins, nodes, source_node_refs,
+                           renderer_node_refs, error, stingray_layout)) return false;
     source_node_hashes.assign(source_node_refs.size(), 0);
     for (std::size_t i = 0; i < source_node_refs.size(); ++i)
-        if (source_node_refs[i]) source_node_hashes[i] = nodes[source_node_refs[i]].name_hash;
+        if (source_node_refs[i] != kNoNode) source_node_hashes[i] = nodes[source_node_refs[i]].name_hash;
     w.u32(static_cast<std::uint32_t>(nodes.size()));
     for (const auto& node : nodes) {
         for (float value : node.rotation) w.f32(value);
@@ -936,15 +1040,18 @@ bool primitive_skin(const Scene& scene, const Primitive& p, std::size_t& skin_in
     return true;
 }
 
-bool skin_node_indices(const Scene& scene, std::size_t skin_index, std::vector<std::uint32_t>& nodes, std::string& error) {
+// a skin's joints as SceneGraph node numbers: the scene's nodes follow the added root when there is one
+bool skin_node_indices(const Scene& scene, std::size_t skin_index, const std::vector<std::size_t>& primitive_skins,
+                       bool stingray_layout, std::vector<std::uint32_t>& nodes, std::string& error) {
     std::vector<int> order, parents;
     if (!collect_active_node_order(scene, order, parents, error)) return false;
+    const std::uint32_t first = adds_root(scene, primitive_skins, stingray_layout) ? 1u : 0u;
     const auto& skin = scene.skins[skin_index];
     nodes.clear();
     for (int joint : skin.joints) {
         auto it = std::find(order.begin(), order.end(), joint);
         if (it == order.end()) { error = "SkinDT joint is not present in the active scene graph"; return false; }
-        nodes.push_back(static_cast<std::uint32_t>(1u + (it - order.begin())));
+        nodes.push_back(static_cast<std::uint32_t>(first + (it - order.begin())));
     }
     return true;
 }
@@ -957,16 +1064,15 @@ std::pair<std::uint32_t, std::uint64_t> resolve_material(const std::string& slot
             break;
         }
     }
-    return {id32_from_id64(slot), resource.empty() ? 0u : resource_name_hash(resource)};
+    return {name_id32(slot), resource.empty() ? 0u : resource_name_hash(resource)};
 }
 
-bool collect_material_bindings(const Scene& scene,
-                               const WriteOptions& options,
+bool collect_material_bindings(const WriteOptions& options,
                                const std::vector<std::string>& material_slots,
                                std::vector<std::pair<std::uint32_t, std::uint64_t>>& bindings,
                                std::string& error) {
     bindings.clear();
-    for (std::size_t i = 0; i < scene.primitives.size(); ++i) {
+    for (std::size_t i = 0; i < material_slots.size(); ++i) {
         const auto resolved = resolve_material(material_slots[i], options);
         const auto existing = std::find_if(bindings.begin(), bindings.end(), [&](const auto& binding) {
             return binding.first == resolved.first;
@@ -989,6 +1095,35 @@ bool collect_material_bindings(const Scene& scene,
 // omni / spot: falloff start, spot angle start, spot angle end (full cones, pi for omni); disk: radius, spot angles;
 // rectangle: half width (x), half height (z), pi, as retail writes them. The trailing block holds the ddgi probe
 // settings (Light.set_probe_grid_density, set_ray_count...) at the values every other retail light carries.
+// cameras on nodes: {name id32, node, near, far, vertical fov, then 55 degrees, 1, 0, 0 as every camera of the game's
+// units has them}; perspective only
+bool write_camera_records(const Scene& scene, const std::vector<std::uint32_t>& source_node_refs, BinaryWriter& w,
+                          std::uint32_t& count, std::string& error) {
+    count = 0;
+    for (std::size_t node_index = 0; node_index < scene.nodes.size(); ++node_index) {
+        const auto& node = scene.nodes[node_index];
+        if (node.camera < 0) continue;
+        if (static_cast<std::size_t>(node.camera) >= scene.cameras.size()) { error = "node references a missing camera"; return false; }
+        const auto& camera = scene.cameras[static_cast<std::size_t>(node.camera)];
+        if (camera.type != CameraInfo::Type::Perspective) { error = "camera " + camera.name + ": the game's unit cameras are perspective"; return false; }
+        if (node_index >= source_node_refs.size() || source_node_refs[node_index] == kNoNode) {
+            error = "camera node is not present in the UNIT SceneGraph: " + node.name;
+            return false;
+        }
+        w.u32(stingray::name_id32(camera.name));
+        w.u32(source_node_refs[node_index]);
+        w.f32(camera.znear > 0.0f ? camera.znear : 0.1f);
+        w.f32(camera.zfar > 0.0f ? camera.zfar : 1000.0f);
+        w.f32(camera.yfov > 0.0f ? camera.yfov : 0.785398f);
+        w.f32(0.959931076f);
+        w.u16(1);
+        w.u16(0);
+        w.u32(0);
+        ++count;
+    }
+    return true;
+}
+
 bool write_light_records(const Scene& scene, const std::vector<std::uint32_t>& source_node_refs,
                          const std::map<int, std::uint64_t>& light_ies,
                          BinaryWriter& w, std::uint32_t& count, std::string& error) {
@@ -999,7 +1134,7 @@ bool write_light_records(const Scene& scene, const std::vector<std::uint32_t>& s
         if (static_cast<std::size_t>(node.light) >= scene.lights.size()) { error = "node references a missing light"; return false; }
         const auto& light = scene.lights[static_cast<std::size_t>(node.light)];
         if (light.type == LightInfo::Type::Directional) continue; // retail units never carry directional lights
-        if (node_index >= source_node_refs.size() || source_node_refs[node_index] == 0) {
+        if (node_index >= source_node_refs.size() || source_node_refs[node_index] == kNoNode) {
             error = "light node is not present in the UNIT SceneGraph: " + node.name;
             return false;
         }
@@ -1024,6 +1159,11 @@ bool write_light_records(const Scene& scene, const std::vector<std::uint32_t>& s
         w.f32(light.intensity * (12.5663706f / 683.0f) * 60.0f);
         w.f32(settings.volumetric);
         w.f32(settings.particle);
+        if (settings.box) {
+            // a box lamp: p0..p5 are the box's min and max
+            for (const float v : settings.box_min) w.f32(v);
+            for (const float v : settings.box_max) w.f32(v);
+        } else {
         w.f32(light.range > 0.0f ? light.range : 8.0f);   // falloff end (engine default 8)
         if (type == LightInfo::Type::Rectangle) {
             w.f32(0.5f * light.size[0]);
@@ -1035,12 +1175,13 @@ bool write_light_records(const Scene& scene, const std::vector<std::uint32_t>& s
             w.f32(spot || disk ? 2.0f * light.outer_cone_angle : 3.14159274f); // spot angle end
         }
         w.f32(0.0f); w.f32(0.0f);                         // box max y/z
+        }
         // flags (Light.set_*): 1 casts shadows, 2 disabled, 4 baked, 8 dynamic, 0x10 spot reflector (spot, disk),
         // 0x20 lens flare, 0x40 force static
         w.u32((settings.shadow ? 0x1u : 0u) | (settings.dynamic ? 0x8u : 0u) |
               (settings.reflector && (spot || disk) ? 0x10u : 0u) | (settings.lens_flare ? 0x20u : 0u));
-        w.u32(spot ? 1u : disk ? 6u : type == LightInfo::Type::Rectangle ? 7u : 0u);
-        w.u64(0);                                         // material
+        w.u32(settings.box ? 2u : spot ? 1u : disk ? 6u : type == LightInfo::Type::Rectangle ? 7u : 0u);
+        w.u64(settings.material);                         // light material
         const auto ies = light_ies.find(static_cast<int>(node_index));
         w.u64(ies == light_ies.end() ? 0u : ies->second); // IES profile
         w.u32(settings.shadow_resolution);                // max shadow resolution
@@ -1069,7 +1210,7 @@ bool write_volume_records(const Scene& scene, const std::vector<std::uint32_t>& 
     for (const auto& volume : scene.asset_definition.volumes) {
         const auto fail = [&](const std::string& why) { error = "volume '" + volume.name + "': " + why; return false; };
         const auto index = static_cast<std::size_t>(volume.source_node);
-        if (index >= source_node_refs.size() || source_node_refs[index] == 0) return fail("its node is not in the UNIT SceneGraph");
+        if (index >= source_node_refs.size() || source_node_refs[index] == kNoNode) return fail("its node is not in the UNIT SceneGraph");
         // the node's full world pose, scale included: the engine tests points against the node's world matrix
         const Matrix4& m = scene.nodes[index].world_stingray;
         const double a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], k = m[10];
@@ -1187,7 +1328,8 @@ std::uint32_t mesh_render_flags_for(const Scene& scene, const Primitive& primiti
         for (int guard = 0; node >= 0 && static_cast<std::size_t>(node) < scene.nodes.size() && guard < 65536; ++guard) {
             for (const auto& setting : settings)
                 if (setting.source_node == node)
-                    return setting.visible ? (setting.shadow ? 0x000c2003u : 0x000c2001u) : 0x00002002u;
+                    return (setting.visible ? (setting.shadow ? 0x000c2003u : 0x000c2001u) : 0x00002002u) |
+                           (setting.occluder ? 0x10u : 0u) | (setting.surface_queries ? 0x20u : 0u) | (setting.culling ? 0u : 0x4u);
             node = scene.nodes[static_cast<std::size_t>(node)].parent;
         }
     }
@@ -1200,11 +1342,43 @@ struct LodObject {
     std::string group;
     std::vector<const LodLevel*> levels;
     std::vector<std::vector<std::uint32_t>> meshes;
+    std::vector<float> down_to;  // per step: the screen height it hands over at
+    int bounds_mesh = -1, orientation_mesh = -1;  // explicit objects; else the top step's first mesh
 };
 
 bool plan_lod_objects(const Scene& scene, std::vector<LodObject>& objects, std::vector<bool>& in_lod, std::string& error) {
     const auto& levels = scene.asset_definition.lod_levels;
     in_lod.assign(scene.primitives.size(), false);
+    if (!scene.asset_definition.lod_objects.empty()) {
+        const auto first_mesh = [&](int node) {
+            if (node < 0) return -1;
+            for (std::size_t i = 0; i < scene.primitives.size(); ++i)
+                if (scene.primitives[i].source_node == node || scene.primitives[i].render_owner_node == node) return static_cast<int>(i);
+            return -1;
+        };
+        for (const auto& source : scene.asset_definition.lod_objects) {
+            LodObject object;
+            object.group = source.name;
+            for (const auto& step : source.steps) {
+                std::vector<std::uint32_t> meshes;
+                for (std::size_t i = 0; i < scene.primitives.size(); ++i)
+                    for (const int node : step.nodes)
+                        if (scene.primitives[i].source_node == node || scene.primitives[i].render_owner_node == node) {
+                            meshes.push_back(static_cast<std::uint32_t>(i));
+                            in_lod[i] = true;
+                            break;
+                        }
+                if (meshes.empty()) { error = "LOD object '" + source.name + "' has a step without meshes"; return false; }
+                object.meshes.push_back(std::move(meshes));
+                object.down_to.push_back(step.to);
+            }
+            if (object.meshes.empty()) { error = "LOD object '" + source.name + "' has no steps"; return false; }
+            object.bounds_mesh = first_mesh(source.bounding_node);
+            object.orientation_mesh = first_mesh(source.orientation_node);
+            objects.push_back(std::move(object));
+        }
+        return true;
+    }
     if (levels.empty()) return true;
     const auto level_of = [&](int node) -> const LodLevel* {
         for (int guard = 0; node >= 0 && static_cast<std::size_t>(node) < scene.nodes.size() && guard < 65536; ++guard) {
@@ -1223,6 +1397,7 @@ bool plan_lod_objects(const Scene& scene, std::vector<LodObject>& objects, std::
     for (auto& object : objects) {
         std::sort(object.levels.begin(), object.levels.end(), [](const LodLevel* a, const LodLevel* b) { return a->level < b->level; });
         object.meshes.resize(object.levels.size());
+        for (const auto* level : object.levels) object.down_to.push_back(level->down_to);
         for (std::size_t k = 1; k < object.levels.size(); ++k)
             if (!(object.levels[k]->down_to < object.levels[k - 1]->down_to)) {
                 error = "LOD group '" + object.group + "': each level must switch at a smaller screen height than the one before";
@@ -1258,15 +1433,16 @@ void write_lod_objects(BinaryWriter& w, const std::vector<LodObject>& objects, c
                        const std::vector<std::uint32_t>& render_flags, const std::vector<bool>& skinned) {
     w.u32(static_cast<std::uint32_t>(objects.size()));
     for (const auto& object : objects) {
-        const auto bounds_mesh = object.meshes.front().front();
+        const auto bounds_mesh = object.bounds_mesh >= 0 ? static_cast<std::uint32_t>(object.bounds_mesh) : object.meshes.front().front();
+        const auto orientation_mesh = object.orientation_mesh >= 0 ? static_cast<std::uint32_t>(object.orientation_mesh) : bounds_mesh;
         w.u32(id32_from_id64(object.group));
         w.u64(resource_name.empty() ? 0u : resource_name_hash(resource_name + ".unit"));
-        w.u32(renderer_node_refs[bounds_mesh]);
-        w.u32(static_cast<std::uint32_t>(object.levels.size()));
+        w.u32(renderer_node_refs[orientation_mesh]);
+        w.u32(static_cast<std::uint32_t>(object.meshes.size()));
         std::uint32_t flags = 0;
-        for (std::size_t k = 0; k < object.levels.size(); ++k) {
-            w.f32(k == 0 ? std::numeric_limits<float>::max() : object.levels[k - 1]->down_to);
-            w.f32(object.levels[k]->down_to);
+        for (std::size_t k = 0; k < object.meshes.size(); ++k) {
+            w.f32(k == 0 ? std::numeric_limits<float>::max() : object.down_to[k - 1]);
+            w.f32(object.down_to[k]);
             w.u32(static_cast<std::uint32_t>(object.meshes[k].size()));
             for (const auto mesh : object.meshes[k]) { w.u32(mesh); flags |= render_flags[mesh]; }
             w.u32(0);
@@ -1293,7 +1469,12 @@ bool write_static_tail(BinaryWriter& w, const Scene& scene, const WriteOptions& 
     w.u32(static_cast<std::uint32_t>(actor_records.size()));
     for (const auto& record : actor_records) w.bytes(record.data(), record.size());
     // actors_2, u32 list, cameras, then lights.
-    for (int i = 0; i < 3; ++i) w.u32(0);
+    for (int i = 0; i < 2; ++i) w.u32(0);
+    BinaryWriter cameras;
+    std::uint32_t camera_count = 0;
+    if (!write_camera_records(scene, source_node_refs, cameras, camera_count, error)) return false;
+    w.u32(camera_count);
+    w.bytes(cameras.data().data(), cameras.data().size());
     BinaryWriter lights;
     std::uint32_t light_count = 0;
     if (!write_light_records(scene, source_node_refs, options.light_ies, lights, light_count, error)) return false;
@@ -1319,12 +1500,10 @@ bool write_static_tail(BinaryWriter& w, const Scene& scene, const WriteOptions& 
     }
     w.u32(0);
     // Unit resource +0x2b0: the engine only creates the animation blender and
-    // instances the state machine named below when this is set (all retail
-    // units that reference a state machine set it).
+    // instances the state machine named below (+0x2b8, resource name hash) when
+    // this is set (all retail units that reference a state machine set it).
     w.u8(options.animation_state_machine_resource.empty() ? 0 : 1);
-    w.u32(static_cast<std::uint32_t>(options.animation_state_machine_resource.size()));
-    if (!options.animation_state_machine_resource.empty())
-        w.bytes(options.animation_state_machine_resource.data(), options.animation_state_machine_resource.size());
+    w.u64(options.animation_state_machine_resource.empty() ? 0u : resource_name_hash(options.animation_state_machine_resource));
 
     // script data (Unit.get_data); empty encodes as {0xffffffff, 0} like the game's units without data
     std::vector<std::uint8_t> dynamic_data;
@@ -1349,7 +1528,7 @@ bool write_static_tail(BinaryWriter& w, const Scene& scene, const WriteOptions& 
     w.u64(0);
 
     std::vector<std::pair<std::uint32_t, std::uint64_t>> bindings;
-    if (!collect_material_bindings(scene, options, material_slots, bindings, error)) {
+    if (!collect_material_bindings(options, material_slots, bindings, error)) {
         if (error.empty()) error = "static UNIT requires at least one material binding";
         return false;
     }
@@ -1369,6 +1548,7 @@ bool write_static_tail(BinaryWriter& w, const Scene& scene, const WriteOptions& 
     w.u64(0);
     w.u64(options.skeleton_resource.empty() ? 0u : resource_name_hash(options.skeleton_resource));
     w.u32(0);
+    w.u32(0);  // splines (+0x4c0)
     return true;
 }
 
@@ -1385,10 +1565,110 @@ bool save_bytes(const std::filesystem::path& path, const std::vector<std::uint8_
 
 } // namespace
 
-bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, const WriteOptions& options) {
+// Joins the primitives of a node into one primitive with a batch per material when they share skin, owner and vertex
+// layout and fit 16-bit indices: batches[i] lists {slot, triangles} of out.primitives[i], materials[i] their source
+// materials.
+void merge_material_meshes(const Scene& in, const std::vector<std::string>& slots, Scene& out,
+                           std::vector<std::vector<std::pair<std::string, std::uint32_t>>>& batches,
+                           std::vector<std::vector<int>>& materials) {
+    out = in;
+    out.primitives.clear();
+    batches.clear();
+    materials.clear();
+    const auto layout = [](const std::vector<VertexChannel>& channels) {
+        std::vector<std::array<std::uint32_t, 3>> keys;
+        for (const auto& c : channels) keys.push_back({static_cast<std::uint32_t>(c.semantic), c.set, c.components});
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    };
+    const auto decal = [&](const Primitive& p) {
+        return p.material >= 0 && static_cast<std::size_t>(p.material) < in.materials.size() &&
+               in.materials[static_cast<std::size_t>(p.material)].shader_decal;
+    };
+    const auto joinable = [&](const Primitive& a, const Primitive& b) {
+        std::size_t skin_a = 0, skin_b = 0;
+        const bool skinned_a = primitive_skin(in, a, skin_a), skinned_b = primitive_skin(in, b, skin_b);
+        return a.source_node >= 0 && a.source_node == b.source_node && a.render_owner_node == b.render_owner_node &&
+               a.collision_object == b.collision_object && a.collision_instance == b.collision_instance &&
+               skinned_a == skinned_b && skin_a == skin_b && a.vertex_color_stream == b.vertex_color_stream &&
+               a.wrap_deform == b.wrap_deform &&
+               decal(a) == decal(b) &&
+               a.mode == 4 && b.mode == 4 && a.morph_targets.empty() && b.morph_targets.empty() &&
+               a.custom_attributes.empty() && b.custom_attributes.empty() &&
+               layout(a.channels) == layout(b.channels) && layout(a.source_channels) == layout(b.source_channels) &&
+               vertex_count(a) + vertex_count(b) <= 65536u;
+    };
+    const auto append = [](std::vector<VertexChannel>& into, const std::vector<VertexChannel>& from) {
+        for (auto& channel : into)
+            for (const auto& other : from)
+                if (other.semantic == channel.semantic && other.set == channel.set) {
+                    channel.values.insert(channel.values.end(), other.values.begin(), other.values.end());
+                    break;
+                }
+    };
+    for (std::size_t i = 0; i < in.primitives.size(); ++i) {
+        const auto& p = in.primitives[i];
+        const auto triangles = static_cast<std::uint32_t>(p.indices.size() / 3);
+        if (!out.primitives.empty() && joinable(out.primitives.back(), p)) {
+            auto& into = out.primitives.back();
+            const auto offset = vertex_count(into);
+            for (const auto index : p.indices) into.indices.push_back(index + offset);
+            append(into.channels, p.channels);
+            append(into.source_channels, p.source_channels);
+            for (int k = 0; k < 3; ++k) {
+                into.bounds_min[k] = std::min(into.bounds_min[k], p.bounds_min[k]);
+                into.bounds_max[k] = std::max(into.bounds_max[k], p.bounds_max[k]);
+                into.source_bounds_min[k] = std::min(into.source_bounds_min[k], p.source_bounds_min[k]);
+                into.source_bounds_max[k] = std::max(into.source_bounds_max[k], p.source_bounds_max[k]);
+            }
+            into.bounds_radius = std::max(into.bounds_radius, p.bounds_radius);
+            into.source_bounds_radius = std::max(into.source_bounds_radius, p.source_bounds_radius);
+            into.name = in.nodes[static_cast<std::size_t>(p.source_node)].name;
+            batches.back().push_back({slots[i], triangles});
+            materials.back().push_back(p.material);
+            continue;
+        }
+        out.primitives.push_back(p);
+        batches.push_back({{slots[i], triangles}});
+        materials.push_back({p.material});
+    }
+}
+
+bool build_unit_v118(const Scene& input, UnitResource& out, std::string& error, const WriteOptions& options) {
     out = {};
+    // each input primitive's material slot, then (multi-material meshes) the primitives joined per node
+    std::vector<std::string> input_slots = options.primitive_material_slots;
+    if (input_slots.empty()) {
+        std::vector<int> material_indices;
+        for (const auto& primitive : input.primitives) material_indices.push_back(primitive.material);
+        std::vector<std::string> names;
+        for (const auto& material : input.materials) names.push_back(material.name);
+        input_slots = lower_material_slots(names, material_indices).primitive_slots;
+    }
+    if (input_slots.size() != input.primitives.size()) {
+        error = "UNIT primitive material slot count does not match primitive count";
+        return false;
+    }
+    Scene merged;
+    std::vector<std::vector<std::pair<std::string, std::uint32_t>>> batches;
+    std::vector<std::vector<int>> batch_materials;
+    if (options.multi_material_meshes) {
+        merge_material_meshes(input, input_slots, merged, batches, batch_materials);
+    } else {
+        for (std::size_t i = 0; i < input.primitives.size(); ++i) {
+            batches.push_back({{input_slots[i], static_cast<std::uint32_t>(input.primitives[i].indices.size() / 3)}});
+            batch_materials.push_back({input.primitives[i].material});
+        }
+    }
+    const Scene& scene = options.multi_material_meshes ? merged : input;
+    // every slot with its source material, over all meshes and batches
+    std::vector<std::pair<std::string, int>> all_slots;
+    for (std::size_t i = 0; i < batches.size(); ++i)
+        for (std::size_t b = 0; b < batches[i].size(); ++b) all_slots.push_back({batches[i][b].first, batch_materials[i][b]});
+    std::vector<std::string> all_slot_names;
+    for (const auto& entry : all_slots) all_slot_names.push_back(entry.first);
     if (scene.primitives.empty()) {
-        error = "current static UNIT v115 profile requires at least one mesh primitive";
+        error = "current static UNIT v118 profile requires at least one mesh primitive";
         return false;
     }
     for (const auto& primitive : scene.primitives) {
@@ -1397,7 +1677,7 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
             return false;
         }
         if (vertex_count(primitive) == 0 || primitive.indices.empty()) {
-            error = "current static UNIT v115 profile requires non-empty indexed geometry in every primitive";
+            error = "current static UNIT v118 profile requires non-empty indexed geometry in every primitive";
             return false;
         }
     }
@@ -1465,29 +1745,15 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
         mesh_indices.push_back(i);
     }
 
-    std::vector<std::string> material_slots = options.primitive_material_slots;
-    if (material_slots.empty()) {
-        std::vector<int> material_indices;
-        material_indices.reserve(scene.primitives.size());
-        for (const auto& primitive : scene.primitives) material_indices.push_back(primitive.material);
-        material_slots = lower_material_slots([&] {
-            std::vector<std::string> names;
-            names.reserve(scene.materials.size());
-            for (const auto& material : scene.materials) names.push_back(material.name);
-            return names;
-        }(), material_indices).primitive_slots;
-    }
-    if (material_slots.size() != scene.primitives.size()) {
-        error = "UNIT primitive material slot count does not match primitive count";
-        return false;
-    }
+    // a mesh's first slot (its own material when it has one batch)
+    std::vector<std::string> material_slots;
+    for (const auto& list : batches) material_slots.push_back(list.front().first);
     std::map<int, std::string> material_to_slot;
     std::map<std::uint32_t, int> slot_to_material;
-    for (std::size_t i = 0; i < material_slots.size(); ++i) {
-        const int material = scene.primitives[i].material < 0 ? -1 : scene.primitives[i].material;
-        const auto& slot = material_slots[i];
+    for (const auto& [slot, source_material] : all_slots) {
+        const int material = source_material < 0 ? -1 : source_material;
         if (slot.empty()) { error = "UNIT material slot cannot be empty"; return false; }
-        const auto owner = slot_to_material.emplace(id32_from_id64(slot), material);
+        const auto owner = slot_to_material.emplace(name_id32(slot), material);
         const auto binding = material_to_slot.emplace(material, slot);
         if ((!owner.second && owner.first->second != material) ||
             (!binding.second && binding.first->second != slot)) {
@@ -1497,7 +1763,7 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
     }
     std::map<std::string, std::string> explicit_bindings;
     for (const auto& binding : options.material_bindings) {
-        if (std::find(material_slots.begin(), material_slots.end(), binding.first) == material_slots.end()) {
+        if (std::find(all_slot_names.begin(), all_slot_names.end(), binding.first) == all_slot_names.end()) {
             error = "UNIT material binding must name a lowered active slot";
             return false;
         }
@@ -1579,7 +1845,7 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
     body.u32(kUnitVersion);
     body.u32(static_cast<std::uint32_t>(scene.primitives.size()));
     for (std::size_t i = 0; i < scene.primitives.size(); ++i) {
-        if (!write_mesh_geometry(body, render_geometry[i], material_slots[i], error, primitive_skins[i] != static_cast<std::size_t>(-1))) return false;
+        if (!write_mesh_geometry(body, render_geometry[i], batches[i], error, primitive_skins[i] != static_cast<std::size_t>(-1))) return false;
     }
     body.u32(static_cast<std::uint32_t>(used_skins.size()));
     for (const auto skin_index : used_skins) {
@@ -1588,7 +1854,7 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
         if (matrices.empty() || matrices.size() != skin.joints.size() || matrices.size() > 256u) { error = "SkinDT requires 1..256 inverse-bind matrices matching joints"; return false; }
         if (!std::all_of(matrices.begin(), matrices.end(), [](const Matrix4& matrix) { return std::all_of(matrix.begin(), matrix.end(), [](float value) { return std::isfinite(value); }); })) { error = "SkinDT inverse-bind matrices must be finite"; return false; }
         std::vector<std::uint32_t> node_indices;
-        if (!skin_node_indices(scene, skin_index, node_indices, error)) return false;
+        if (!skin_node_indices(scene, skin_index, primitive_skins, options.multi_material_meshes, node_indices, error)) return false;
         body.u32(static_cast<std::uint32_t>(matrices.size()));
         for (const auto& matrix : matrices) for (float value : matrix) body.f32(value);
         body.u32(static_cast<std::uint32_t>(node_indices.size()));
@@ -1608,19 +1874,43 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
         const auto& blob = options.simple_animation;
         if (blob.size() < 20 || read_u32(blob, 16) != blob.size()) { error = "simple animation body has an invalid size header"; return false; }
         std::vector<std::uint32_t> group_nodes;
-        if (!skin_node_indices(scene, options.simple_animation_skin, group_nodes, error)) return false;
+        if (!skin_node_indices(scene, options.simple_animation_skin, primitive_skins, options.multi_material_meshes, group_nodes, error)) return false;
         if (read_u32(blob, 8) != group_nodes.size()) { error = "simple animation track count must match the skin joint count"; return false; }
         body.u32(static_cast<std::uint32_t>(blob.size()));
         body.bytes(blob.data(), blob.size());
-        body.u32(1);
-        body.u32(0);
-        body.u32(static_cast<std::uint32_t>(group_nodes.size()));
-        for (auto node : group_nodes) body.u32(node);
+        const auto& named = scene.asset_definition.simple_animation_groups;
+        if (named.empty()) {
+            body.u32(1);
+            body.u32(0);
+            body.u32(static_cast<std::uint32_t>(group_nodes.size()));
+            for (auto node : group_nodes) body.u32(node);
+        } else {
+            // named groups: their nodes in SceneGraph numbers (the active node order, after an added root)
+            std::vector<int> order, parents;
+            if (!collect_active_node_order(scene, order, parents, error)) return false;
+            const std::uint32_t first = adds_root(scene, primitive_skins, options.multi_material_meshes) ? 1u : 0u;
+            body.u32(static_cast<std::uint32_t>(named.size()));
+            for (const auto& [name, nodes] : named) {
+                if (nodes.size() != group_nodes.size()) {
+                    error = "simple animation group " + name + " lists " + std::to_string(nodes.size()) + " nodes, the animation has " +
+                            std::to_string(group_nodes.size()) + " tracks";
+                    return false;
+                }
+                body.u32(name.empty() ? 0u : name_id32(name));
+                body.u32(static_cast<std::uint32_t>(nodes.size()));
+                for (const auto& node_name : nodes) {
+                    const auto it = std::find_if(order.begin(), order.end(), [&](int n) { return scene.nodes[static_cast<std::size_t>(n)].name == node_name; });
+                    if (it == order.end()) { error = "simple animation group " + name + ": no node " + node_name; return false; }
+                    body.u32(static_cast<std::uint32_t>(first + (it - order.begin())));
+                }
+            }
+        }
     }
     std::vector<std::uint32_t> source_node_refs;
     std::vector<std::uint32_t> renderer_node_refs;
     std::vector<std::uint32_t> source_node_hashes;
-    if (!write_scene_graph(body, scene, root_name_hash, mesh_name_hashes, joint_name_hashes, primitive_skins, source_node_refs, renderer_node_refs, source_node_hashes, error)) return false;
+    if (!write_scene_graph(body, scene, root_name_hash, mesh_name_hashes, joint_name_hashes, primitive_skins, source_node_refs,
+                           renderer_node_refs, source_node_hashes, error, options.multi_material_meshes)) return false;
     std::vector<std::uint8_t> physics_scene;
     std::vector<std::vector<std::uint8_t>> actor_records;
     if (!primary_actor.empty()) actor_records.push_back(primary_actor);
@@ -1639,13 +1929,8 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
     for (const auto& definition : scene.asset_definition.node_actors) {
         // shapes fitted in the node's frame without its scale (actors take the node's position and rotation)
         const auto index = static_cast<std::size_t>(definition.source_node);
-        Matrix4 frame = scene.nodes[index].world_stingray;
-        for (int axis = 0; axis < 3; ++axis) {
-            const float length = std::sqrt(frame[axis * 4] * frame[axis * 4] + frame[axis * 4 + 1] * frame[axis * 4 + 1] +
-                                           frame[axis * 4 + 2] * frame[axis * 4 + 2]);
-            if (!(length > 1e-8f)) { error = "actor '" + definition.name + "' has a zero scale"; return false; }
-            for (int row = 0; row < 3; ++row) frame[axis * 4 + row] /= length;
-        }
+        Matrix4 frame;
+        if (!unscaled_frame(scene, index, frame)) { error = "actor '" + definition.name + "' has a zero scale"; return false; }
         std::vector<Primitive> local;
         for (const auto& primitive : scene.collider_primitives) {
             if (primitive.collision_object != definition.source_node) continue;
@@ -1680,6 +1965,91 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
         if (!physics::serialize_actor(actor, record, error)) return false;
         actor_records.push_back(std::move(record));
     }
+    for (const auto& definition : scene.asset_definition.source_actors) {
+        // each shape from its mesh node's geometry (drawn or physics only), in the actor node's frame without scale
+        const auto index = static_cast<std::size_t>(definition.source_node);
+        if (definition.source_node < 0 || index >= scene.nodes.size() || source_node_refs[index] == kNoNode) {
+            error = "actor '" + definition.name + "' is on a node that isn't in the unit";
+            return false;
+        }
+        Matrix4 frame;
+        if (!unscaled_frame(scene, index, frame)) { error = "actor '" + definition.name + "' has a zero scale"; return false; }
+        const auto& node_name = scene.nodes[index].name;
+        physics::PhysicsActor actor;
+        actor.name = definition.name;
+        actor.name_hash = physics::template_id32(definition.name);
+        actor.actor_template = definition.actor_template;
+        actor.node = node_name.empty() ? definition.name : node_name;
+        actor.node_hash = source_node_hashes[index];
+        actor.mass = definition.mass;
+        actor.enabled = definition.enabled;
+        // the inverse of a rotation + translation frame
+        const auto inverse_rigid = [](const Matrix4& m) {
+            Matrix4 r{};
+            for (int c = 0; c < 3; ++c)
+                for (int row = 0; row < 3; ++row) r[static_cast<std::size_t>(c * 4 + row)] = m[static_cast<std::size_t>(row * 4 + c)];
+            for (int row = 0; row < 3; ++row)
+                r[static_cast<std::size_t>(12 + row)] = -(r[static_cast<std::size_t>(row)] * m[12] + r[static_cast<std::size_t>(4 + row)] * m[13] +
+                                                          r[static_cast<std::size_t>(8 + row)] * m[14]);
+            r[15] = 1.0f;
+            return r;
+        };
+        for (const auto& shape : definition.shapes) {
+            // mesh and convex shapes in the actor's frame; a box, sphere or capsule is fitted in its mesh node's frame
+            // (as Stingray's physics compiler fits one) and placed relative to the actor
+            const bool primitive_shape = shape.shape == ColliderShape::Box || shape.shape == ColliderShape::Sphere ||
+                                         shape.shape == ColliderShape::Capsule;
+            if (shape.source_node < 0 || static_cast<std::size_t>(shape.source_node) >= scene.nodes.size()) {
+                error = "actor '" + definition.name + "': a shape has no mesh node";
+                return false;
+            }
+            Matrix4 shape_frame = frame;
+            if (primitive_shape && !unscaled_frame(scene, static_cast<std::size_t>(shape.source_node), shape_frame)) {
+                error = "actor '" + definition.name + "': its shape node has a zero scale";
+                return false;
+            }
+            std::vector<Primitive> local;
+            for (const auto* list : {&scene.primitives, &scene.collider_primitives})
+                for (const auto& primitive : *list) {
+                    if (primitive.source_node != shape.source_node) continue;
+                    Primitive moved;
+                    if (!physics::localize_rigid_primitive(primitive, shape_frame, moved, error)) {
+                        error = "actor '" + definition.name + "': " + error;
+                        return false;
+                    }
+                    local.push_back(std::move(moved));
+                }
+            if (local.empty()) {
+                error = "actor '" + definition.name + "': its shape node " + scene.nodes[static_cast<std::size_t>(shape.source_node)].name + " has no mesh";
+                return false;
+            }
+            physics::FittedActorOptions fit;
+            fit.actor_template = definition.actor_template;
+            fit.shape_template = shape.shape_template;
+            fit.material = shape.material;
+            fit.mass = definition.mass;
+            switch (shape.shape) {
+            case ColliderShape::Sphere: fit.shape = physics::PhysicsShapeType::Sphere; break;
+            case ColliderShape::Box: fit.shape = physics::PhysicsShapeType::Box; break;
+            case ColliderShape::Capsule: fit.shape = physics::PhysicsShapeType::Capsule; break;
+            case ColliderShape::Convex: fit.shape = physics::PhysicsShapeType::Convex; break;
+            case ColliderShape::Geometry: fit.shape = physics::PhysicsShapeType::TriangleMesh; break;
+            }
+            physics::PhysicsActor fitted;
+            if (!physics::build_actor(local, definition.name, actor.node, actor.node_hash, fit, fitted, error)) {
+                error = "actor '" + definition.name + "': " + error;
+                return false;
+            }
+            const Matrix4 placed = primitive_shape ? multiply_matrix(inverse_rigid(frame), shape_frame) : identity_matrix();
+            for (auto& fitted_shape : fitted.shapes) {
+                if (primitive_shape) fitted_shape.local_transform = multiply_matrix(placed, fitted_shape.local_transform);
+                actor.shapes.push_back(std::move(fitted_shape));
+            }
+        }
+        std::vector<std::uint8_t> record;
+        if (!physics::serialize_actor(actor, record, error)) return false;
+        actor_records.push_back(std::move(record));
+    }
     std::vector<LodObject> lods;
     std::vector<bool> in_lod;
     if (!plan_lod_objects(scene, lods, in_lod, error)) return false;
@@ -1691,7 +2061,7 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
         const auto skin_position = skinned ? std::find(used_skins.begin(), used_skins.end(), primitive_skins[i]) : used_skins.end();
         const auto skin_ref = skinned ? static_cast<std::uint32_t>(scene.primitives.size() +
             static_cast<std::size_t>(skin_position - used_skins.begin()) + 1u) : 0u;
-        if (renderer_node_refs[i] == 0) {
+        if (renderer_node_refs[i] == kNoNode) {
             error = "MeshObject has no matching renderer SceneGraph node";
             return false;
         }
@@ -1740,9 +2110,7 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
                 auto* material_inputs = type && type->is_string() && type->string == "get_material" ? member(node, "inputs") : nullptr;
                 auto* material = material_inputs ? member(*material_inputs, "name") : nullptr;
                 if (material && material->is_string())
-                    for (std::size_t i = 0; i < material_slots.size(); ++i) {
-                        const auto& slot = material_slots[i];
-                        const int source = scene.primitives[i].material;
+                    for (const auto& [slot, source] : all_slots) {
                         const bool named = slot == material->string || (source >= 0 &&
                             static_cast<std::size_t>(source) < scene.materials.size() &&
                             scene.materials[static_cast<std::size_t>(source)].name == material->string);
@@ -1828,17 +2196,20 @@ bool build_unit_v115(const Scene& scene, UnitResource& out, std::string& error, 
                     return false;
                 }
             }
+    } else if (!scene.asset_definition.flow_resource.empty()) {
+        flow = scene.asset_definition.flow_resource;
+        flow_dynamic_data = scene.asset_definition.flow_data;
     }
-    if (!write_static_tail(body, scene, options, material_slots, actor_records, physics_scene, source_node_refs,
+    if (!write_static_tail(body, scene, options, all_slot_names, actor_records, physics_scene, source_node_refs,
                            lod_section.data(), flow, flow_dynamic_data, error)) return false;
 
     out.body = body.data();
     return true;
 }
 
-bool write_unit_v115(const Scene& scene, const std::filesystem::path& path, std::string& error, const WriteOptions& options) {
+bool write_unit_v118(const Scene& scene, const std::filesystem::path& path, std::string& error, const WriteOptions& options) {
     UnitResource resource;
-    if (!build_unit_v115(scene, resource, error, options)) return false;
+    if (!build_unit_v118(scene, resource, error, options)) return false;
     auto bytes = std::move(resource.body);
     const std::string resource_name = options.resource_name.empty() ? path.stem().string() : options.resource_name;
     if (options.cooked_envelope) {

@@ -12,7 +12,7 @@
 
 namespace dtglb::stingray::material {
 
-// The shader section of a shader provider / parent material stream (version 0x2b): the compiled shaders of every
+// The shader section of a shader provider / parent material stream (version 0x2d): the compiled shaders of every
 // context and pass, as the game's D3D12 renderer loads them. decode() and encode() are exact inverses for every
 // shader section the game ships. Names are IdString32 values.
 struct RenderState {
@@ -88,7 +88,7 @@ struct ShaderContext {
 };
 
 struct ShaderSection {
-    std::uint32_t version = 0x2b;
+    std::uint32_t version = 0x2d;
     std::uint32_t name = 0;
     std::vector<ShaderContext> contexts;
     std::vector<std::uint8_t> conditions; // condition_language bytecode, kept as is
@@ -100,9 +100,9 @@ struct ShaderSection {
 
 bool decode_shader_section(const std::vector<std::uint8_t>& bytes, ShaderSection& out, std::string& error);
 
-// A shader_library_group resource (version 0x6a, engine loader FUN_1402c7320 -> FUN_1402cabb0 per library): the
+// A shader_library_group resource (version 0x6f): the
 // engine's own shaders that materials pick by name (material stream direct shader selector) instead of through a
-// shader provider. Each library: u32 0x6a, shader_data and device_data laid out as in a shader section, between them
+// shader provider. Each library: u32 0x6f, shader_data and device_data laid out as in a shader section, between them
 // three lists (meaning open, kept as they are).
 struct ShaderLibraryTemplate {
     struct Item {
@@ -114,7 +114,7 @@ struct ShaderLibraryTemplate {
 };
 
 struct ShaderLibrary {
-    std::uint32_t version = 0x6a;
+    std::uint32_t version = 0x6f;
     std::vector<ShaderData> shader_data;
     std::vector<std::vector<std::array<std::uint32_t, 5>>> records;
     std::vector<std::vector<std::uint32_t>> lists;
@@ -123,7 +123,7 @@ struct ShaderLibrary {
 };
 
 struct ShaderLibraryGroup {
-    std::uint32_t version = 0x6a;
+    std::uint32_t version = 0x6f;
     std::vector<ShaderLibrary> libraries;
 };
 

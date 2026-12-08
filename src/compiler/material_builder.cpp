@@ -1,4 +1,5 @@
 #include "compiler/material_builder.h"
+#include "stingray/material/surface_materials.h"
 #include "compiler/source_queries.h"
 #include "processing/image_sampler.h"
 #include "stingray/material/emissive_profile.h"
@@ -6,6 +7,7 @@
 #include "stingray/material/pbr_emissive_profile.h"
 #include "stingray/material/surface_shader.h"
 #include "stingray/material/transparent_profile.h"
+#include "stingray/unit/wrap_deform.h"
 #include "stingray/murmur_hash.h"
 #include "stingray/resource_name.h"
 #include "stingray/texture/texture_writer.h"
@@ -291,12 +293,7 @@ float sample_scalar_repeat(const stingray::texture::ImageRGBA& image, std::size_
 std::string core_material_gap(const Scene& scene, const MaterialInfo& material) {
     if (material.intent == MaterialInfo::Intent::External) return {};
     if (material.intent == MaterialInfo::Intent::Donor) return {};
-    static const std::array<const char*, 8> allowed_surface_materials{{
-        "default", "metal_solid", "metal_sheet", "cloth", "concrete", "brick", "bone", "plastic"}};
-    if (std::find_if(allowed_surface_materials.begin(), allowed_surface_materials.end(),
-                     [&](const char* value) { return material.surface_material == value; }) ==
-        allowed_surface_materials.end())
-        return "unknown surface material";
+    if (!stingray::material::known_surface_material(material.surface_material)) return "unknown surface material";
     if (material.intent == MaterialInfo::Intent::Template)
         return "named Darktide material templates are not supported; use an external material or a game shader";
     const bool own_shader = material.intent == MaterialInfo::Intent::Shader;
@@ -492,7 +489,7 @@ bool world_surface_blend_v1(const stingray::material::MaterialStream& donor) {
     static constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> variables{{
         {0x221fd3eau, 24u}, {0x962c2f49u, 28u}, {0xed4bd4a3u, 20u},
         {0xb4f7e4eau, 12u}, {0x2567cfb7u, 16u}}};
-    if (donor.version != 61 || donor.direct_shader_selector_hash != 0 ||
+    if (donor.version != stingray::material::kMaterialVersion || donor.direct_shader_selector_hash != 0 ||
         donor.shader_provider_material_hash != 0xfca4919a8f02c7c0ull ||
         donor.parent_material_hash != 0x6338fcbda2d49d0aull ||
         donor.textures.size() != channels.size() || donor.variables.size() != variables.size() ||
@@ -710,6 +707,78 @@ std::uint32_t authored_id32(const std::string& name) {
     return stingray::id32_from_id64(name);
 }
 
+// The stream is a shader material itself (it holds the shaders): the material names a copy of it as its shader
+// provider, as the game's own materials made on one do, with its variables (edited) and the texture channels set.
+// The shader material's own resource name is the shader_streams entry for the stream.
+bool build_game_shader_child(const Scene& scene, const MaterialInfo& material, const CompilationContext& context,
+                             const stingray::material::MaterialStream& shader, const std::string& stem, const std::string& slot,
+                             ResourceGraph& graph, std::vector<std::pair<std::string, std::string>>& bindings, std::string& error) {
+    const auto self = std::find_if(material.shader_streams.begin(), material.shader_streams.end(), [&](const auto& entry) {
+        return std::filesystem::path(entry.second).lexically_normal() == std::filesystem::path(material.donor_stream_path).lexically_normal();
+    });
+    if (self == material.shader_streams.end()) {
+        error = "game shader material " + material.donor_stream_path + " is not in its shader_streams";
+        return false;
+    }
+    // the shader material's own parent shader material first, when it has one
+    ResourceKey owned_parent, owned_shader;
+    const std::uint64_t parent = shader.parent_material_hash;
+    if (parent) {
+        const auto stream = material.shader_streams.find(parent);
+        if (stream == material.shader_streams.end()) {
+            error = "game shader material " + opaque_id(parent) + " has no shader stream";
+            return false;
+        }
+        if (!own_shader_material(context, graph, parent, stream->second, 0, nullptr, owned_parent, error)) return false;
+    }
+    if (!own_shader_material(context, graph, self->first, self->second, parent, parent ? &owned_parent : nullptr, owned_shader, error))
+        return false;
+    std::vector<ResourceKey> dependencies{owned_shader};
+    stingray::material::InheritedMaterialSpec child;
+    child.shader_provider_material_hash = stingray::resource_name_hash(owned_shader.name);
+    child.surface_material = material.surface_material;
+    child.variables = shader.variables;
+    child.variable_data = shader.variable_data;
+    for (const auto& [name, values] : material.shader_variables) {
+        const auto hash = authored_id32(name);
+        const auto found = std::find_if(child.variables.begin(), child.variables.end(),
+                                        [&](const auto& variable) { return variable.name_hash == hash; });
+        if (found == child.variables.end()) { error = "game shader has no variable '" + name + "'"; return false; }
+        const std::size_t floats = found->klass + 1u;
+        if (found->klass > 3 || values.size() != floats || found->data_offset + floats * 4 > child.variable_data.size()) {
+            error = "game shader variable '" + name + "' takes " + std::to_string(floats) + " number(s)";
+            return false;
+        }
+        for (std::size_t i = 0; i < floats; ++i) {
+            if (!std::isfinite(values[i])) { error = "game shader variable '" + name + "' must be finite"; return false; }
+            std::memcpy(child.variable_data.data() + found->data_offset + i * 4, &values[i], 4);
+        }
+    }
+    if (!material.shader_textures.empty()) {
+        std::array<stingray::texture::ImageRGBA, 4> images;
+        if (!prepare_core_images(scene, material, images, error, true, true)) return false;
+        for (const auto& [channel, source] : material.shader_textures) {
+            const std::size_t image = source == "base_color" ? 0 : source == "emissive" ? 1 : source == "normal" ? 2 : 3;
+            const auto& profile = source == "base_color" ? stingray::texture::substance_basic_bca_profile()
+                                : source == "emissive"   ? stingray::texture::pbr_emissive_em_profile()
+                                : source == "normal"     ? stingray::texture::substance_basic_nm_profile()
+                                                         : stingray::texture::substance_basic_orm_profile();
+            const auto texture_stem = stem + "_" + source;
+            const auto key = context.generated_key("texture", texture_stem);
+            if (std::none_of(graph.owned.begin(), graph.owned.end(), [&](const auto& node) { return node.key == key; }))
+                graph.owned.push_back({key, texture_stem + ".texture", TextureResource{images[image], profile}, {}});
+            child.textures.push_back({authored_id32(channel), stingray::resource_name_hash(key.name)});
+            if (std::find(dependencies.begin(), dependencies.end(), key) == dependencies.end()) dependencies.push_back(key);
+        }
+    }
+    stingray::material::MaterialStream resource;
+    if (!stingray::material::build_inherited_material(child, resource, error)) return false;
+    const auto key = context.generated_key("material", stem);
+    graph.owned.push_back({key, stem + ".material", std::move(resource), std::move(dependencies)});
+    bindings.push_back({slot, key.name});
+    return true;
+}
+
 bool build_game_shader_material(const Scene& scene, const MaterialInfo& material, const CompilationContext& context,
                                 const std::string& stem, const std::string& slot, ResourceGraph& graph,
                                 std::vector<std::pair<std::string, std::string>>& bindings, std::string& error) {
@@ -741,6 +810,8 @@ bool build_game_shader_material(const Scene& scene, const MaterialInfo& material
         error = "game shader stream is not a v61 material stream (" + error + "): " + material.donor_stream_path;
         return false;
     }
+    if (!parsed.shader_blob.empty())
+        return build_game_shader_child(scene, material, context, parsed, stem, slot, graph, bindings, error);
     for (const auto& [name, values] : material.shader_variables) {
         const auto hash = authored_id32(name);
         const auto found = std::find_if(parsed.variables.begin(), parsed.variables.end(),
@@ -842,6 +913,43 @@ bool build_game_shader_material(const Scene& scene, const MaterialInfo& material
 }
 }
 
+// A plain material that follows the body shape: the game has no basic material for head gear, so it is drawn by an own
+// shader doing what the basic one does (colour + opacity, normal map, occlusion / roughness / metal, glow).
+bool basic_surface_material(const MaterialInfo& material, MaterialInfo& out, std::string& error) {
+    if (material.alpha_mode == "BLEND") {
+        error = "material " + material.name + ": a see-through (blend) material can't follow the body shape; use alpha clip";
+        return false;
+    }
+    out = material;
+    out.intent = MaterialInfo::Intent::Shader;
+    out.shader_textures = {{"bca", "base_color"}, {"nm", "normal"}, {"orm", "orm"}};
+    out.shader_parameters.clear();
+    out.shader_runtime_textures.clear();
+    out.shader_decal = false;
+    out.shader_alpha_clip = material.alpha_mode == "MASK" ? material.alpha_cutoff : -1.0f;
+    const bool glows = material.emissive[0] > 0.0f || material.emissive[1] > 0.0f || material.emissive[2] > 0.0f;
+    std::string code = R"(void surface(SurfaceInput i, inout Surface s)
+{
+    float4 color = sample_bca(i.uv);
+    s.base_color = color.rgb;
+    s.opacity = color.a;
+    s.normal = tangent_to_world(i, unpack_normal(sample_nm(i.uv)));
+    float3 orm = sample_orm(i.uv).rgb;
+    s.ao = orm.r;
+    s.roughness = orm.g;
+    s.metallic = orm.b;
+)";
+    if (glows) {
+        out.shader_textures.emplace("em", "emissive");
+        out.shader_parameters["glow"] = {material.emissive[0] * material.emissive_strength,
+                                         material.emissive[1] * material.emissive_strength,
+                                         material.emissive[2] * material.emissive_strength};
+        code += "    s.emissive = sample_em(i.uv).rgb * glow;\n";
+    }
+    out.shader_code = code + "}\n";
+    return true;
+}
+
 // A shader of the asset's own (Shader intent): the surface function compiled into a shader material stream, and the
 // material the meshes use naming it as its shader, with the parameter values and textures by name.
 bool build_own_shader_material(const Scene& scene, const MaterialInfo& material, const CompilationContext& context,
@@ -856,6 +964,22 @@ bool build_own_shader_material(const Scene& scene, const MaterialInfo& material,
     spec.alpha_cutoff = material.shader_alpha_clip;
     spec.double_sided = material.double_sided;
     spec.decal = material.shader_decal;
+    spec.decal_gear = material.shader_decal_gear;
+    // following the body shape: the deform map and its range, neutral (no offset) until the game sets them
+    const std::string wrap_prefix = material.wrap_deform
+        ? std::string(stingray::unit::wrap_input_prefix(static_cast<stingray::unit::WrapCage>(material.wrap_deform))) + "_wrap_deform_"
+        : std::string();
+    std::map<std::string, std::vector<float>> parameters = material.shader_parameters;
+    if (material.wrap_deform) {
+        spec.wrap_deform = true;
+        spec.wrap_inputs = wrap_prefix.substr(0, wrap_prefix.size() - std::string("_wrap_deform_").size());
+        for (const char* end : {"min", "max"}) {
+            if (!parameters.emplace(wrap_prefix + end, std::vector<float>{0.0f, 0.0f, 0.0f}).second)
+                { error = "material " + material.name + ": " + wrap_prefix + end + " is set by the game, give the parameter another name"; return false; }
+            spec.parameters.push_back({wrap_prefix + end, {0.0f, 0.0f, 0.0f}});
+        }
+        spec.textures.push_back(wrap_prefix + "map");
+    }
     const auto shader_key = context.generated_key("material", stem + "_shader");
     stingray::material::MaterialStream shader;
     if (!stingray::material::build_surface_shader(spec, stingray::resource_name_hash(shader_key.name), shader, error)) {
@@ -885,7 +1009,15 @@ bool build_own_shader_material(const Scene& scene, const MaterialInfo& material,
             if (std::find(dependencies.begin(), dependencies.end(), key) == dependencies.end()) dependencies.push_back(key);
         }
     }
-    for (const auto& [name, value] : material.shader_parameters) {
+    if (material.wrap_deform) {
+        const auto map_stem = stem + "_wrap_deform_map";
+        const auto map_key = context.generated_key("texture", map_stem);
+        graph.owned.push_back({map_key, map_stem + ".texture",
+            TextureResource{solid_image({128, 128, 128, 255}), stingray::texture::substance_basic_orm_profile()}, {}});
+        child.textures.push_back({stingray::id32_from_id64(wrap_prefix + "map"), stingray::resource_name_hash(map_key.name)});
+        dependencies.push_back(map_key);
+    }
+    for (const auto& [name, value] : parameters) {
         stingray::material::Variable variable;
         variable.klass = static_cast<std::uint32_t>(value.size() - 1);
         variable.name_hash = stingray::id32_from_id64(name);
@@ -1134,6 +1266,14 @@ bool build_core_materials(const Scene& scene, const CompilationContext& context,
             if (!build_game_shader_material(scene, material, context,
                     context.file_base() + "_material_" + std::to_string(i), slot,
                     graph, bindings, error)) return false;
+            continue;
+        }
+        if (material.wrap_deform && (material.intent == MaterialInfo::Intent::Generated ||
+                                     material.intent == MaterialInfo::Intent::Emissive)) {
+            MaterialInfo basic;
+            if (!basic_surface_material(material, basic, error) ||
+                !build_own_shader_material(scene, basic, context, context.file_base() + "_material_" + std::to_string(i), slot,
+                                           graph, bindings, error)) return false;
             continue;
         }
         if (material.intent == MaterialInfo::Intent::Shader) {

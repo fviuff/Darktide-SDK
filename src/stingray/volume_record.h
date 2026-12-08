@@ -18,10 +18,13 @@ struct VolumeShape {
     std::uint32_t name = 0;   // IdString32
     std::vector<std::array<double, 2>> outline;
     double bottom = 0, top = 0;
+    // the floor's triangles as outline point numbers, when the source has them (the level editor's cap triangulation)
+    std::vector<std::array<std::uint32_t, 3>> triangles;
 };
 
-// the record of a shape (points on a straight edge dropped, made counter-clockwise, ear-clipped); false when the
-// outline has fewer than 3 points, no height, or crosses itself
+// the record of a shape (made counter-clockwise; without triangles: points on a straight edge dropped, ear-clipped);
+// false when the outline has fewer than 3 points, no height, a triangle names a point it doesn't have, or (ear
+// clipping) it crosses itself
 bool make_volume_record(VolumeShape shape, bool box_shape, std::vector<std::uint8_t>& record, std::string& error);
 // the shape a record holds (frame, name, outline, height)
 bool read_volume_record(const std::vector<std::uint8_t>& record, VolumeShape& shape, std::string& error);

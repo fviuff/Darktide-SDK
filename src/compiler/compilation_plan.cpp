@@ -151,7 +151,7 @@ std::vector<std::string> current_compiler_gaps(const Scene& s, const CompileOpti
             if ((channel.semantic == VertexChannel::Semantic::BlendIndices ||
                  channel.semantic == VertexChannel::Semantic::BlendWeights) && channel.set > 1u)
                 unsupported_skin_channel_set = true;
-            if (channel.semantic == VertexChannel::Semantic::Color) active_color_attribute = true;
+            if (channel.semantic == VertexChannel::Semantic::Color && !primitive.vertex_color_stream) active_color_attribute = true;
             if (channel.semantic == VertexChannel::Semantic::Texcoord) {
                 if (channel.set > 6u) unsupported_texcoord_set = true;
                 if (skinned && channel.set > 1u) unsupported_skinned_texcoord_set = true;
@@ -441,6 +441,7 @@ CompilationPlan plan_compilation(const Scene& scene, const CompileOptions& optio
                 state.mask = authored.mask;
                 state.additive = authored.additive;
                 state.events_at = authored.events_at;
+                state.scripts_at = authored.scripts_at;
                 state.exit_event = authored.exit_event;
                 state.exit_blend = authored.exit_blend;
                 plan.state_machine_states.push_back(std::move(state));

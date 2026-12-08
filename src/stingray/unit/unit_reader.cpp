@@ -9,7 +9,7 @@
 namespace dtglb::stingray::unit {
 namespace {
 
-constexpr std::uint32_t kUnitVersion = 0x73;
+constexpr std::uint32_t kUnitVersion = 0x76;
 constexpr std::uint32_t kMaxCount = 1u << 24;
 
 // A bounds-checked little-endian cursor; any read past the end sets failed and returns zeros.
@@ -262,7 +262,7 @@ bool read_unit(const std::vector<std::uint8_t>& file, Unit& unit, std::string& e
         return false;
     }
     Reader r{body.data(), body.size()};
-    if (r.u32() != kUnitVersion) { error = "not a UNIT v115"; return false; }
+    if (r.u32() != kUnitVersion) { error = "not a UNIT v118"; return false; }
 
     unit.geometries.resize(r.count());
     for (auto& g : unit.geometries) if (!read_geometry(r, g)) break;
@@ -312,7 +312,7 @@ bool read_unit(const std::vector<std::uint8_t>& file, Unit& unit, std::string& e
         camera.near_range = r.f32();
         camera.far_range = r.f32();
         camera.vertical_fov = r.f32();
-        r.skip(12);  // a float, two u16, u32
+        for (auto& b : camera.tail) b = r.get<std::uint8_t>();
     }
     unit.lights.resize(r.count());
     for (auto& light : unit.lights) {
@@ -359,10 +359,7 @@ bool read_unit(const std::vector<std::uint8_t>& file, Unit& unit, std::string& e
     if (!require_empty(r, "unknown (after movers)", error)) return false;
 
     unit.animation_blender = r.get<std::uint8_t>();
-    {
-        const auto name = r.bytes();
-        unit.state_machine.assign(name.begin(), name.end());
-    }
+    unit.state_machine = r.u64();
     unit.script_data = r.bytes();  // script data (dynamic data, Unit.get_data)
     for (auto groups = r.count(), i = 0u; i < groups && !r.failed; ++i) {  // visibility groups: name, mesh indices
         UnitVisibilityGroup group;
@@ -389,6 +386,7 @@ bool read_unit(const std::vector<std::uint8_t>& file, Unit& unit, std::string& e
         r.skip(static_cast<std::size_t>(r.count()) * 8);
         r.skip(12 + 40 + 12);
     }
+    unit.splines = r.bytes();
     if (r.failed) { error = "UNIT ends early (" + std::to_string(body.size()) + " bytes)"; return false; }
     // a UNIT embedded in a level is padded to 4 bytes
     const auto padded = body.size() - r.at < 4 && std::all_of(body.begin() + r.at, body.end(), [](std::uint8_t b) { return b == 0; });
@@ -485,7 +483,8 @@ bool decode_geometry(const Unit& unit, const UnitGeometry& g, DecodedGeometry& o
                 out.colors.resize(n * 4);
                 for (std::size_t i = 0; i < n; ++i)
                     for (std::size_t k = 0; k < 4; ++k)
-                        out.colors[i * 4 + k] = c.type == kFloat3 ? (k < 3 ? f(c, i, k) : 1.0f) : element(c, i, k)[0] / 255.0f;
+                        // byte colours are stored blue, green, red, alpha
+                        out.colors[i * 4 + k] = c.type == kFloat3 ? (k < 3 ? f(c, i, k) : 1.0f) : element(c, i, k < 3 ? 2 - k : 3)[0] / 255.0f;
                 break;
             case kBlendIndices: index_channel = &c; break;
             case kBlendWeights: weight_channel = &c; break;

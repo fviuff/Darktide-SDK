@@ -52,6 +52,14 @@ const std::vector<RenderState> kDecalStates = {
     {17, 0, 0, 0}, {19, 0, 1, 0}, {23, 0, 1, 0}, {95, 0, 0, 0}, {96, 0, 0, 0}, {1, 0, 2, 0}, {94, 0, 7, 0},
     {29, 0, 1, 0}, {14, 0, 7, 0}, {13, 0, 0, 0},
 };
+// the same pass turned around for decals on characters and weapons: their G-buffer passes write a decal group into
+// stencil bits 0x60 (weapons 0x20), so the test passes where those bits are not 0 (comparison not equal)
+const std::vector<RenderState> kGearDecalStates = [] {
+    auto states = kDecalStates;
+    for (auto& state : states)
+        if (state.key == 21 || state.key == 25) state.value = 6;
+    return states;
+}();
 // a material texture's sampler: anisotropic, wrapping in u, v and w
 const std::vector<RenderState> kTextureSampler = {{1, 0, 1, 0}, {2, 0, 1, 0}, {3, 0, 1, 0}, {0, 0, 21, 0}, {4, 0, 0, 0}};
 // a decal's texture clamps, so its edges never wrap around
@@ -104,7 +112,8 @@ cbuffer global_environment_settings
     float global_roughness_multiplier; float metallic_roughness_multiplier; float non_metallic_roughness_multiplier;
     float global_reflectance_multiplier; float reflection_boost; float reflection_smooth_bias; float ambient_enabled;
     float3 global_ambient_tint; float3 local_ambient_tint; float ambient_depth_occlusion_enabled;
-    float ambient_normal_weight_enabled; float2 specular_ao_intensity; float specular_ao_horizon_occlusion;
+    float ambient_normal_weight_enabled; float fog_global_diffuse_map_enabled; float2 specular_ao_intensity;
+    float specular_ao_horizon_occlusion;
     float sun_enabled; float3 sun_direction; float3 sun_color; float sun_disk_enabled; float sun_disk_size;
     float3 local_shadow_map_bias; float3 sun_shadow_map_bias; float3 ssm_shadow_map_bias;
     float sun_shadows_enabled; float ssm_enabled; float skydome_u_offset; float skydome_intensity;
@@ -119,10 +128,10 @@ cbuffer global_environment_settings
 };
 
 // bindless resources the engine binds for every material
-Texture2D<float4> global_texture2D[] : register(t0, space2);
-SamplerState global_samplers[] : register(s0, space2);
+Texture2D<float4> __GLOBAL__texture2D[] : register(t0, space2);
+SamplerState __GLOBAL__samplers[] : register(s0, space2);
 SamplerState static_minlod_sampler : register(s0, space31);
-RWBuffer<uint> global_feedback_buffers[] : register(u0, space31);
+RWBuffer<uint> __GLOBAL__feedback_buffers[] : register(u0, space31);
 
 static const float2 halton[32] = {
     float2(0, -0.166667014), float2(-0.25, 0.166666985), float2(0.25, -0.388889015), float2(-0.375, -0.0555559993),
@@ -170,9 +179,9 @@ static uint2 dt_pixel;
 // feedback the game's shaders write (one quad in 8x8, rotating per frame)
 float4 dt_sample(uint sampler_index, uint2 texture_index, uint2 minlod, float2 uv)
 {
-    SamplerState s = global_samplers[sampler_index];
-    Texture2D<float4> t = global_texture2D[NonUniformResourceIndex(texture_index.x)];
-    Texture2D<float4> resident = global_texture2D[NonUniformResourceIndex(minlod.x)];
+    SamplerState s = __GLOBAL__samplers[sampler_index];
+    Texture2D<float4> t = __GLOBAL__texture2D[NonUniformResourceIndex(texture_index.x)];
+    Texture2D<float4> resident = __GLOBAL__texture2D[NonUniformResourceIndex(minlod.x)];
     float clamp_lod = resident.Sample(static_minlod_sampler, uv).x * 32.0;
     float4 value = t.SampleBias(s, uv, sampler_lod_bias.x, int2(0, 0), clamp_lod);
 #ifndef DT_NO_FEEDBACK
@@ -183,7 +192,7 @@ float4 dt_sample(uint sampler_index, uint2 texture_index, uint2 minlod, float2 u
         uint width = minlod.y >> 16, height = minlod.y & 65535;
         uint cell = (uint)(frac(uv.x) * width) + (uint)(frac(uv.y) * height) * width;
         uint previous;
-        InterlockedMin(global_feedback_buffers[minlod.x + 1][cell], lod, previous);
+        InterlockedMin(__GLOBAL__feedback_buffers[minlod.x + 1][cell], lod, previous);
     }
 #endif
     return value;
@@ -247,6 +256,9 @@ struct VsIn
     uint bone_indices : BLENDINDICES;
     float4 bone_weights : BLENDWEIGHTS;
 #endif
+#ifdef WRAP
+    uint4 wrap_deform : WRAPDEFORM;
+#endif
 };
 
 struct Varyings
@@ -278,12 +290,36 @@ float3 skin_vector(uint indices, float4 weights, float3 v)
 }
 #endif
 
+#ifdef WRAP
+// the cage points' offsets from the deform map (a texel per point, 0..1 between min and max), blended by the weights
+float3 wrap_offset(uint4 w)
+{
+    SamplerState s = __GLOBAL__samplers[WRAP_SAMPLER];
+    Texture2D<float4> t = __GLOBAL__texture2D[NonUniformResourceIndex(WRAP_TEXTURE.x)];
+    float3 a = t.SampleLevel(s, float2(f16tof32(w.x), 0.5), 0).rgb - 0.5 / 255.0;
+    float3 b = t.SampleLevel(s, float2(f16tof32(w.y), 0.5), 0).rgb - 0.5 / 255.0;
+    float3 c = t.SampleLevel(s, float2(f16tof32(w.z), 0.5), 0).rgb - 0.5 / 255.0;
+    float wb = ((w.w >> 8) & 255) / 255.0, wc = (w.w & 255) / 255.0;
+    return WRAP_MIN + (a * (1.0 - wb - wc) + b * wb + c * wc) * (WRAP_MAX - WRAP_MIN);
+}
+#endif
+
+// the mesh position, moved onto the current body shape when the material follows one
+float4 rest_position(VsIn input)
+{
+    float4 p = input.position;
+#ifdef WRAP
+    p.xyz += wrap_offset(input.wrap_deform);
+#endif
+    return p;
+}
+
 #ifdef POSITION_ONLY
 Varyings vs_main(VsIn input)
 {
-    float4 p = input.position;
+    float4 p = rest_position(input);
 #ifdef SKINNED
-    p = float4(skin_point(bones, input.bone_indices, input.bone_weights, input.position), 1.0);
+    p = float4(skin_point(bones, input.bone_indices, input.bone_weights, p), 1.0);
 #endif
     Varyings o;
     o.position = mul(p, world_view_proj);
@@ -297,18 +333,19 @@ float4 ps_main() : SV_Target0
 #else
 Varyings vs_main(VsIn input)
 {
-    float4 p = input.position;
-    float4 last_p = input.position;
+    float4 rest = rest_position(input);
+    float4 p = rest;
+    float4 last_p = rest;
     float3 n = oct_decode(input.normal);
     float3 t = oct_decode(input.tangent_frame.xy);
     float3 b = -oct_decode(input.tangent_frame.zw);
 #ifdef SKINNED
-    p = float4(skin_point(bones, input.bone_indices, input.bone_weights, input.position), 1.0);
+    p = float4(skin_point(bones, input.bone_indices, input.bone_weights, rest), 1.0);
     n = skin_vector(input.bone_indices, input.bone_weights, n);
     t = skin_vector(input.bone_indices, input.bone_weights, t);
     b = skin_vector(input.bone_indices, input.bone_weights, b);
 #ifndef DEPTH_ONLY
-    last_p = float4(skin_point(last_bones, input.bone_indices, input.bone_weights, input.position), 1.0);
+    last_p = float4(skin_point(last_bones, input.bone_indices, input.bone_weights, rest), 1.0);
 #endif
 #endif
     Varyings o = (Varyings)0;
@@ -532,10 +569,16 @@ bool runtime_texture(const SurfaceShaderSpec& spec, const std::string& name) {
     return std::find(spec.runtime_textures.begin(), spec.runtime_textures.end(), name) != spec.runtime_textures.end();
 }
 
+// whether a pass reads the material's textures and parameters: the G-buffer always, the shadow pass when it clips or
+// its vertex stage reads the deform map
+bool material_inputs(const SurfaceShaderSpec& spec, bool depth_only) {
+    return !depth_only || spec.alpha_clip || spec.wrap_deform;
+}
+
 std::string object_cbuffer(const SurfaceShaderSpec& spec, bool depth_only) {
     std::ostringstream s;
     s << "cbuffer " << (depth_only ? "c_depth_only" : "c_per_object") << "\n{\n";
-    if (!depth_only || spec.alpha_clip)
+    if (material_inputs(spec, depth_only))
         for (const auto& t : spec.textures)
             if (!runtime_texture(spec, t))
                 s << "    uint __BINDLESS_SAMPLER_" << t << ";\n    uint2 __BINDLESS_TEX2D_" << t
@@ -547,11 +590,11 @@ std::string object_cbuffer(const SurfaceShaderSpec& spec, bool depth_only) {
         s << "    float4x4 view_proj;\n    float4x4 world_view_proj;\n    float4x4 world;\n";
         if (!depth_only) s << "    float4x4 last_world;\n    float4x4 last_view_proj;\n    uint camera_index;\n";
     }
-    if (!depth_only || spec.alpha_clip)
+    if (material_inputs(spec, depth_only))
         for (const auto& p : spec.parameters)
             s << "    float" << (p.value.size() > 1 ? std::to_string(p.value.size()) : std::string()) << " " << p.name << ";\n";
     s << "};\n";
-    if (depth_only && !spec.alpha_clip) return s.str();
+    if (!material_inputs(spec, depth_only)) return s.str();
     // plain registers after the ones the stages use (bones t0-t1, the decal's engine textures t0-t2 / s0-s2)
     int slot = 3;
     for (const auto& t : spec.textures) {
@@ -573,6 +616,11 @@ std::string stage_source(const SurfaceShaderSpec& spec, bool skinned, bool depth
     if (skinned) s << "#define SKINNED\n";
     if (depth_only) s << "#define DEPTH_ONLY\n#define DT_NO_FEEDBACK\n";
     if (spec.alpha_clip) s << "#define ALPHA_CLIP\n#define ALPHA_CUTOFF " << float_text(spec.alpha_cutoff) << "\n";
+    if (spec.wrap_deform) {
+        const std::string prefix = spec.wrap_inputs + "_wrap_deform_";
+        s << "#define WRAP\n#define WRAP_SAMPLER __BINDLESS_SAMPLER_" << prefix << "map\n#define WRAP_TEXTURE __BINDLESS_TEX2D_"
+          << prefix << "map\n#define WRAP_MIN " << prefix << "min\n#define WRAP_MAX " << prefix << "max\n";
+    }
     s << kEngineInterface;
     if (!depth_only || spec.alpha_clip) {
         s << object_cbuffer(spec, depth_only) << "\n#line 1 \"surface\"\n" << spec.code << "\n";
@@ -596,9 +644,10 @@ bool build_surface_shader(const SurfaceShaderSpec& spec, std::uint64_t own_name,
         "view_proj", "world_view_proj", "world", "last_world", "last_view_proj", "camera_index", "bones", "last_bones",
         "surface", "halton", "jitter", "dt_pixel", "dt_sample", "oct_decode", "oct_encode", "sign_not_zero",
         "unpack_normal", "tangent_to_world", "skin_point", "skin_vector", "run_surface", "vs_main", "ps_main",
+        "rest_position", "wrap_offset",
         "VsIn", "Varyings", "GBuffer", "Surface", "SurfaceInput", "global_viewport", "global_environment_settings",
-        "c_per_object", "c_depth_only", "global_texture2D", "global_samplers", "static_minlod_sampler",
-        "global_feedback_buffers", "inv_world", "bounding_volume", "decal_surface_normal", "DecalOutput"};
+        "c_per_object", "c_depth_only", "__GLOBAL__texture2D", "__GLOBAL__samplers", "static_minlod_sampler",
+        "__GLOBAL__feedback_buffers", "inv_world", "bounding_volume", "decal_surface_normal", "DecalOutput"};
     {
         // every member of the two global constant buffers
         const std::string_view text(kEngineInterface);
@@ -626,6 +675,18 @@ bool build_surface_shader(const SurfaceShaderSpec& spec, std::uint64_t own_name,
         if (std::find(spec.textures.begin(), spec.textures.end(), t) == spec.textures.end())
             { error = "runtime texture " + t + " is not one of the shader's textures"; return false; }
     if (spec.code.find("surface") == std::string::npos) { error = "the shader code has no surface function"; return false; }
+    if (spec.wrap_deform) {
+        const std::string prefix = spec.wrap_inputs + "_wrap_deform_";
+        const auto parameter = [&](const std::string& name) {
+            return std::any_of(spec.parameters.begin(), spec.parameters.end(),
+                               [&](const auto& p) { return p.name == name && p.value.size() == 3; });
+        };
+        if (spec.decal) { error = "a decal can't follow the body shape"; return false; }
+        if ((spec.wrap_inputs != "body" && spec.wrap_inputs != "headgear") ||
+            std::find(spec.textures.begin(), spec.textures.end(), prefix + "map") == spec.textures.end() ||
+            !parameter(prefix + "min") || !parameter(prefix + "max"))
+            { error = "following the body shape needs the " + prefix + "map texture and float3 " + prefix + "min / max"; return false; }
+    }
 
     struct Variant { std::uint32_t name; std::uint32_t context; bool skinned; bool depth_only; };
     const auto own_hex = [&] { char b[17]; std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(own_name)); return std::string(b); }();
@@ -672,13 +733,14 @@ bool build_surface_shader(const SurfaceShaderSpec& spec, std::uint64_t own_name,
         data.tail = {v.depth_only ? 0u : 1u, 0u}; // shadow passes draw in submission order (passes_sort_mode immediate)
         ShaderPass pass;
         pass.render_states = kBaseStates;
-        const auto& overrides = spec.decal ? kDecalStates : v.depth_only ? kShadowStates : kGbufferStates;
+        const auto& overrides = spec.decal ? (spec.decal_gear ? kGearDecalStates : kDecalStates)
+                                : v.depth_only ? kShadowStates : kGbufferStates;
         pass.render_states.insert(pass.render_states.end(), overrides.begin(), overrides.end());
         if (spec.double_sided && !spec.decal) pass.render_states.push_back({1, 0, 1, 0});
         if (spec.decal)
             for (const char* engine : {"linear_depth", "temp_gbuffer1", "temp_gbuffer2"})
                 pass.sampler_states.push_back({id32_from_id64(engine), kEngineSampler});
-        if (!v.depth_only || spec.alpha_clip)
+        if (material_inputs(spec, v.depth_only))
             for (const auto& t : spec.textures)
                 pass.sampler_states.push_back({id32_from_id64(t), spec.decal ? kDecalTextureSampler : kTextureSampler});
         RootTable roots;
@@ -710,7 +772,7 @@ bool build_surface_shader(const SurfaceShaderSpec& spec, std::uint64_t own_name,
     section.default_data = std::move(defaults);
 
     MaterialStream stream;
-    stream.version = 62;
+    stream.version = kMaterialVersion;
     for (const auto& t : spec.textures) stream.unknown_u32.push_back(id32_from_id64(t)); // its sampler names
     stream.contexts = {{kSurfaceMaterialContext, kSurfaceMaterialDefault}};
     stream.shader_blob = encode_shader_section(section);

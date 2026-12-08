@@ -1,5 +1,6 @@
 #include "stingray/resource_name.h"
 #include "stingray/material/material_v61.h"
+#include "stingray/material/surface_materials.h"
 #include "stingray/murmur_hash.h"
 #include <algorithm>
 #include <cstring>
@@ -50,7 +51,7 @@ bool locate_v61_variable_data(const std::vector<std::uint8_t>& bytes,
     std::size_t hp = 0;
     std::uint32_t version=0, material_offset=0, material_size=0;
     std::uint32_t shader_offset=0, shader_size=0, other_offset=0, other_size=0;
-    if (!pull(bytes,hp,bytes.size(),version) || (version != 61 && version != 62) ||
+    if (!pull(bytes,hp,bytes.size(),version) || (version != 68) ||
         !pull(bytes,hp,bytes.size(),material_offset) || material_offset != kMaterialPayloadOffset ||
         !pull(bytes,hp,bytes.size(),material_size) || !pull(bytes,hp,bytes.size(),shader_offset) ||
         !pull(bytes,hp,bytes.size(),shader_size) || !pull(bytes,hp,bytes.size(),other_offset) ||
@@ -111,7 +112,7 @@ bool locate_v61_variable_data(const std::vector<std::uint8_t>& bytes,
 }
 
 bool validate_material_stream_model(const MaterialStream& m, std::string& error) {
-    if (m.version != 60 && m.version != 61 && m.version != 62) { error="unsupported material stream version"; return false; }
+    if (m.version != 68) { error="unsupported material stream version"; return false; }
     const unsigned shader_provider_forms = (m.direct_shader_selector_hash != 0 ? 1u : 0u) +
         (m.shader_provider_material_hash != 0 ? 1u : 0u) + (!m.shader_blob.empty() ? 1u : 0u);
     if (shader_provider_forms != 1u) { error="material requires exactly one shader provider form"; return false; }
@@ -155,7 +156,7 @@ bool parse_material_stream(const std::vector<std::uint8_t>& b, MaterialStream& o
     if(b.size()<28){error="material stream is shorter than 28-byte header";return false;}
     MaterialStream m;std::size_t hp=0;std::uint32_t material_offset=0,material_size=0,shader_offset=0,shader_size=0,other_offset=0,other_size=0;
     if(!pull(b,hp,b.size(),m.version)||!pull(b,hp,b.size(),material_offset)||!pull(b,hp,b.size(),material_size)||!pull(b,hp,b.size(),shader_offset)||!pull(b,hp,b.size(),shader_size)||!pull(b,hp,b.size(),other_offset)||!pull(b,hp,b.size(),other_size)){error="material stream header truncated";return false;}
-    if(m.version!=60&&m.version!=61&&m.version!=62){error="unsupported material stream version";return false;} if(material_offset!=28){error="unsupported material payload offset";return false;}
+    if(m.version!=68){error="unsupported material stream version";return false;} if(material_offset!=28){error="unsupported material payload offset";return false;}
     const std::uint64_t me64=static_cast<std::uint64_t>(material_offset)+material_size;if(me64>b.size()){error="material section points outside stream";return false;}const auto me=static_cast<std::size_t>(me64);
     std::size_t shader_end=me;if(shader_size){if(shader_offset!=me||static_cast<std::uint64_t>(shader_offset)+shader_size>b.size()){error="invalid/non-contiguous shader section";return false;}shader_end=static_cast<std::size_t>(shader_offset)+shader_size;}
     std::size_t other_end=shader_end;if(other_size){if(other_offset!=shader_end||static_cast<std::uint64_t>(other_offset)+other_size>b.size()){error="invalid/non-contiguous auxiliary section";return false;}other_end=static_cast<std::size_t>(other_offset)+other_size;}
@@ -178,22 +179,25 @@ bool parse_material_stream(const std::vector<std::uint8_t>& b, MaterialStream& o
 }
 
 std::vector<std::uint8_t> serialize_material_header(const MaterialHeader& h, std::string& error) {
-    if(h.stream_name.empty()){error="material stream name is empty";return{};}if(h.stream_name.size()>30){error="material stream name exceeds 30-byte header field";return{};}for(unsigned char c:h.stream_name)if(c>0x7f){error="material stream name must be ASCII";return{};}
-    std::vector<std::uint8_t> out(68,0);const auto type=id64("material");std::memcpy(out.data(),&type,8);std::memcpy(out.data()+8,&h.resource_hash,8);std::uint32_t one=1,thirty=30;std::memcpy(out.data()+16,&one,4);out[28]=1;std::memcpy(out.data()+29,&thirty,4);std::memcpy(out.data()+33,&one,4);std::memcpy(out.data()+38,h.stream_name.data(),h.stream_name.size());return out;
+    if(h.stream_name.empty()){error="material stream name is empty";return{};}for(unsigned char c:h.stream_name)if(c==0||c>0x7f){error="material stream name must be ASCII";return{};}
+    // body = the stream path and its terminating NUL, size at +29
+    const auto body_size=static_cast<std::uint32_t>(h.stream_name.size()+1);
+    std::vector<std::uint8_t> out(kMaterialHeaderPrefixBytes+body_size,0);const auto type=id64("material");std::memcpy(out.data(),&type,8);std::memcpy(out.data()+8,&h.resource_hash,8);std::uint32_t one=1;std::memcpy(out.data()+16,&one,4);out[28]=1;std::memcpy(out.data()+29,&body_size,4);std::memcpy(out.data()+33,&one,4);std::memcpy(out.data()+kMaterialHeaderPrefixBytes,h.stream_name.data(),h.stream_name.size());return out;
 }
 
 bool parse_material_header(const std::vector<std::uint8_t>& b, MaterialHeader& out, std::string& error) {
-    if(b.size()!=68){error="material header must be exactly 68 bytes";return false;}if(read_at<std::uint64_t>(b,0)!=id64("material")){error="material type hash mismatch";return false;}if(read_at<std::uint32_t>(b,16)!=1||read_at<std::uint32_t>(b,20)!=0||read_at<std::uint32_t>(b,24)!=0||b[28]!=1||read_at<std::uint32_t>(b,29)!=30||read_at<std::uint32_t>(b,33)!=1||b[37]!=0){error="material fixed header fields mismatch";return false;}MaterialHeader h;h.resource_hash=read_at<std::uint64_t>(b,8);std::size_t n=0;while(n<30&&b[38+n]){if(b[38+n]>0x7f){error="material stream name is not ASCII";return false;}++n;}for(std::size_t i=n;i<30;++i)if(b[38+i]!=0){error="material stream field has nonzero bytes after terminator";return false;}h.stream_name.assign(reinterpret_cast<const char*>(b.data()+38),n);if(h.stream_name.empty()){error="material stream name is empty";return false;}out=std::move(h);return true;
+    if(b.size()<kMaterialHeaderPrefixBytes+1){error="material header is too short";return false;}if(read_at<std::uint64_t>(b,0)!=id64("material")){error="material type hash mismatch";return false;}if(read_at<std::uint32_t>(b,16)!=1||read_at<std::uint32_t>(b,20)!=0||read_at<std::uint32_t>(b,24)!=0||b[28]!=1||read_at<std::uint32_t>(b,33)!=1||b[37]!=0){error="material fixed header fields mismatch";return false;}
+    const std::size_t body_size=read_at<std::uint32_t>(b,29);if(body_size==0||kMaterialHeaderPrefixBytes+body_size!=b.size()){error="material header body size mismatch";return false;}
+    MaterialHeader h;h.resource_hash=read_at<std::uint64_t>(b,8);const auto* body=b.data()+kMaterialHeaderPrefixBytes;std::size_t n=0;while(n<body_size&&body[n]){if(body[n]>0x7f){error="material stream name is not ASCII";return false;}++n;}if(n+1!=body_size){error="material stream name must fill the body up to its terminator";return false;}h.stream_name.assign(reinterpret_cast<const char*>(body),n);if(h.stream_name.empty()){error="material stream name is empty";return false;}out=std::move(h);return true;
 }
 
 bool build_inherited_material(const InheritedMaterialSpec& s, MaterialStream& out, std::string& error) {
     if(!s.shader_provider_material_hash){error="inherited material requires a nonzero shader provider material hash";return false;}
-    static const std::array<const char*,8> allowed{{"default","metal_solid","metal_sheet","cloth","concrete","brick","bone","plastic"}};
-    if(!s.surface_material.empty() && std::find_if(allowed.begin(),allowed.end(),[&](const char* v){return s.surface_material==v;})==allowed.end()){error="unknown surface material";return false;}
+    if(!s.surface_material.empty() && !known_surface_material(s.surface_material)){error="unknown surface material";return false;}
     if (s.contexts.has_value() && !s.surface_material.empty()) { error="inherited material cannot combine explicit contexts with surface_material"; return false; }
-    MaterialStream m;m.version=61;m.direct_shader_selector_hash=0;m.shader_provider_material_hash=s.shader_provider_material_hash;m.parent_material_hash=s.parent_material_hash;m.textures=s.textures;m.variables=s.variables;m.variable_data=s.variable_data;
+    MaterialStream m;m.version=kMaterialVersion;m.direct_shader_selector_hash=0;m.shader_provider_material_hash=s.shader_provider_material_hash;m.parent_material_hash=s.parent_material_hash;m.textures=s.textures;m.variables=s.variables;m.variable_data=s.variable_data;
     if (!s.contexts.has_value()) {
-        ContextBinding c;c.name_hash=kSurfaceMaterialContextHash;c.value_hash=id32_from_id64(s.surface_material.empty()?"default":s.surface_material);m.contexts.push_back(c);
+        ContextBinding c;c.name_hash=kSurfaceMaterialContextHash;c.value_hash=name_id32(s.surface_material.empty()?"default":s.surface_material);m.contexts.push_back(c);
     } else {
         for (const auto& c : *s.contexts) {
             if (std::find_if(m.contexts.begin(), m.contexts.end(), [&](const ContextBinding& prior){ return prior.name_hash == c.name_hash; }) != m.contexts.end()) { error="inherited material contexts contain duplicate names"; return false; }

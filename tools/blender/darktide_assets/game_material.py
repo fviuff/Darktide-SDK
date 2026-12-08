@@ -59,8 +59,11 @@ def preset(text, extract, game_folder):
     bundle = os.path.join(game_folder, "bundle")
     read = lambda rel: open(os.path.join(bundle, *rel.split("/")), "rb").read()
     rel = stream_path(extract, material_hash(text))
-    provider, parent, textures, variables = layout(read(rel))
+    own = read(rel)
+    provider, parent, textures, variables = layout(own)
     shader_streams, pending = {}, [provider, parent]
+    if struct.unpack_from("<I", own, 16)[0]:  # it holds its own shaders
+        shader_streams["%016x" % material_hash(text)] = rel
     while pending:
         material = pending.pop()
         if not material or "%016x" % material in shader_streams:

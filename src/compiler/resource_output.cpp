@@ -117,7 +117,7 @@ bool serialize_graph(const ResourceGraph& graph, const std::filesystem::path& di
             std::string state_machine_resource;
             for (const auto& dependency : node.dependencies)
                 if (dependency.type == "state_machine") state_machine_resource = dependency.name;
-            if (ok && !validation::validate_unit_v115(path, report, state_machine_resource)) { error = report; ok = false; }
+            if (ok && !validation::validate_unit_v118(path, report, state_machine_resource)) { error = report; ok = false; }
         } else if (const auto* state_machine = std::get_if<std::vector<std::uint8_t>>(&node.resource)) {
             ok = save(path, *state_machine, error);
             if (ok) {
@@ -199,15 +199,10 @@ bool serialize_graph(const ResourceGraph& graph, const std::filesystem::path& di
 bool write_build_manifest(const ResourceGraph& graph, const SerializedResources& resources,
                           const std::filesystem::path& directory,
                           std::string& error, const BuildMetadata& metadata) {
-    // what Custom Assets reads: the compiler and game it is for, the package's name, the roots, every resource with its
-    // file (and stream), and the game's resources to load first. Build reports go to compile_manifest.json (--manifest).
+    // what Custom Assets reads: the roots, every resource with its file (and stream), the game's resources to load
+    // first and, when it is named, the package. Build reports go to compile_manifest.json (--manifest).
     std::ostringstream json;
-    json << "{\n  \"schema\":1,"
-         << "\n  \"compiler\":{\"name\":\"DarktideGLBCompiler\",\"version\":\"0.3.0-beta\"},"
-         << "\n  \"target\":{\"id\":" << quote(metadata.target_profile.id) << '}';
-    if (!metadata.package_name.empty())
-        json << ",\n  \"package\":{\"key\":{\"type\":\"package\",\"name\":" << quote(metadata.package_name) << "}}";
-    json << ",\n  \"roots\":[";
+    json << "{\n  \"roots\":[";
     bool first = true;
     for (const auto& root : graph.roots) { if (!first) json << ','; first = false; json << key_json(root); }
     json << "],\n  \"resources\":[";
@@ -217,19 +212,24 @@ bool write_build_manifest(const ResourceGraph& graph, const SerializedResources&
         const auto* primary = find_artifact(resources, node.key, ArtifactRole::Primary);
         if (!primary) { error = "resource has no primary artifact: " + node.key.type + ":" + node.key.name; return false; }
         if (!first) json << ','; first = false;
-        json << "\n    {\"key\":" << key_json(node.key) << ",\"file\":{\"path\":" << quote(primary->path)
-             << ",\"size\":" << primary->size << '}';
+        json << "\n    {\"key\":" << key_json(node.key) << ",\"file\":{\"path\":" << quote(primary->path) << '}';
         if (const auto* stream = find_artifact(resources, node.key, ArtifactRole::Stream))
-            json << ",\"stream\":{\"file\":{\"path\":" << quote(stream->path) << ",\"size\":" << stream->size << "}}";
+            json << ",\"stream\":{\"file\":{\"path\":" << quote(stream->path) << "}}";
         json << '}';
     }
-    json << "\n  ],\n  \"external_resources\":[";
-    first = true;
-    for (const auto& ref : resources.closure.external) {
-        if (!first) json << ','; first = false;
-        json << "{\"key\":" << key_json(ref.key) << ",\"package_member\":" << (ref.package_member ? "true" : "false") << '}';
+    json << "\n  ]";
+    if (!resources.closure.external.empty()) {
+        json << ",\n  \"external_resources\":[";
+        first = true;
+        for (const auto& ref : resources.closure.external) {
+            if (!first) json << ','; first = false;
+            json << "\n    {\"key\":" << key_json(ref.key) << (ref.package_member ? ",\"package_member\":true}" : "}");
+        }
+        json << "\n  ]";
     }
-    json << "]\n}\n";
+    if (!metadata.package_name.empty())
+        json << ",\n  \"package\":{\"key\":{\"type\":\"package\",\"name\":" << quote(metadata.package_name) << "}}";
+    json << "\n}\n";
     const auto text = json.str();
     return save(directory / "build.json", {text.begin(), text.end()}, error);
 }

@@ -1,5 +1,5 @@
 #pragma once
-// Reads a UNIT v115 resource (the game's or ours) back: mesh geometry, skins, scene graph, mesh objects, LOD objects,
+// Reads a UNIT v118 resource (the game's or ours) back: mesh geometry, skins, scene graph, mesh objects, LOD objects,
 // material bindings and the skeleton. Geometry the unit streams lives in its .stream file (a sequence of records, one
 // per streamed mesh in the LOD objects' stream order: the mesh's vertex stream count, then the data of each stream the
 // unit leaves empty, then the indices if the unit has none); apply_unit_stream fills it in. decode_geometry turns a geometry's packed channels into plain float arrays.
@@ -81,6 +81,7 @@ struct UnitLight {
 struct UnitCamera {
     std::uint32_t name = 0, node = 0;
     float near_range = 0, far_range = 0, vertical_fov = 0;
+    std::array<std::uint8_t, 12> tail{};  // a float, two u16, u32
 };
 
 struct UnitLodStep {
@@ -177,16 +178,18 @@ struct Unit {
     std::string stream_name;                                           // "data/xx/<hash>.stream", empty = not streamed
     std::vector<UnitVisibilityGroup> visibility_groups;
     std::vector<std::uint8_t> script_data;  // Unit.get_data values (stingray/unit/script_data.h), empty = none
-    std::string state_machine;                                         // state machine resource path, empty = none
+    std::uint64_t state_machine = 0;                                   // STATE_MACHINE resource name, 0 = none
     std::vector<UnitTerrain> terrains;
     // kept as stored
     std::vector<std::uint8_t> flow, flow_dynamic_data, triangle_finder, physics_scene;
+    // spline records, each sized by its u32 at +0x20 (Unit.spline / SplineUnitResource); empty in every retail unit
+    std::vector<std::uint8_t> splines;
     std::uint8_t animation_blender = 0;
     // sections read past without keeping them held something (8-byte node list, cloth actors, volumes, skeleton entries)
     bool unkept_sections = false;
 };
 
-// file: a cooked resource (with the 38-byte envelope) or a bare v115 body
+// file: a cooked resource (with the 38-byte envelope) or a bare v118 body
 bool read_unit(const std::vector<std::uint8_t>& file, Unit& unit, std::string& error);
 bool apply_unit_stream(Unit& unit, const std::vector<std::uint8_t>& stream, std::string& error);
 

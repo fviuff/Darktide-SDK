@@ -44,6 +44,7 @@ bool decode_evaluation_clip(const std::vector<std::uint8_t>& cooked, EvaluationC
     float prefix_gate = 0;
     while (read<std::uint16_t>(body, offset) != 3) {
         const auto kind = read<std::uint16_t>(body, offset); offset += 2;
+        if (kind == 2) { offset += 8; continue; }  // a trigger {id32, time}: no pose
         EvaluationKey key; key.bone = read<std::uint16_t>(body, offset); offset += 2;
         key.time = read<float>(body, offset); offset += 4;
         key.path = kind == 4 ? AnimationPath::Translation : kind == 5 ? AnimationPath::Rotation : AnimationPath::Scale;

@@ -28,6 +28,7 @@ struct PlannedStateMachineState {
     int blend_variable2 = -1;                // 2D blend: second variable, blend_value2 per clip
     std::vector<float> blend_value2;
     std::vector<std::pair<float, std::string>> events_at;
+    std::vector<std::pair<float, std::string>> scripts_at;
     std::string exit_event;
     float exit_blend = 0.2f;
 };

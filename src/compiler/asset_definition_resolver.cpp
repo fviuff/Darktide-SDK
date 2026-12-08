@@ -10,6 +10,16 @@ bool resolve_asset_definition(Scene& scene, std::string& error) {
     error.clear();
     scene.collider_primitives.clear();
     const auto& asset = scene.asset_definition;
+    if (!asset.collision_only_nodes.empty()) {
+        const std::set<int> only(asset.collision_only_nodes.begin(), asset.collision_only_nodes.end());
+        std::vector<Primitive> render;
+        for (auto& primitive : scene.primitives) {
+            if (!only.count(primitive.source_node)) { render.push_back(std::move(primitive)); continue; }
+            if (primitive.mode != 4 || primitive.indices.size() < 3) { error = "physics shape meshes must be triangles"; return false; }
+            scene.collider_primitives.push_back(std::move(primitive));
+        }
+        scene.primitives = std::move(render);
+    }
     // a node actor's mesh is its shape, never drawn
     std::set<int> actor_nodes;
     std::set<std::string> actor_names;

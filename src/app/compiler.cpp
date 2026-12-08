@@ -6,9 +6,10 @@
 #include "compiler/resource_output.h"
 #include "app/asset_settings.h"
 #include "compiler/compilation_context.h"
+#include "compiler/asset_definition_resolver.h"
 #include "gltf/glb_loader.h"
 #include "stingray/murmur_hash.h"
-#include "stingray/unit/unit_v115.h"
+#include "stingray/unit/unit_v118.h"
 #include "stingray/bones/bones_writer.h"
 #include "stingray/animation/animation_writer.h"
 #include "stingray/material/material_v61.h"
@@ -185,7 +186,7 @@ bool write_manifest(const Scene& s,
     f << ",\n  \"unit\": ";
     if (unit_path.empty()) f << "null";
     else f << "\"" << json_escape(unit_path.filename().string()) << "\"";
-    f << ",\n  \"unit_version\": 115,\n"
+    f << ",\n  \"unit_version\": 118,\n"
       << "  \"mesh_geometry_version\": 1,\n"
       << "  \"coordinate_conversion\": \"uniform asset scale, then glTF Y-up RH -> Stingray Z-up RH; "
       << (s.asset_definition.node_bodies.empty()
@@ -667,6 +668,7 @@ int compile(const CompileOptions& requested_options) {
     load_options.scene_index = options.scene_index;
     load_options.animation_index = options.animation_index;
     load_options.material_variant = options.material_variant;
+    if (options.asset_definition) load_options.asset_definition = &*options.asset_definition;
 #ifdef _WIN32
     const auto input_path = windows_long_path(options.input);
 #else
@@ -682,6 +684,14 @@ int compile(const CompileOptions& requested_options) {
 #endif
         std::cerr << "compile failed: " << error << "\n";
         return 2;
+    }
+    if (options.node_named_meshes) {
+        std::map<int, int> meshes_on;
+        for (const auto& primitive : scene.primitives) ++meshes_on[primitive.source_node];
+        for (auto& primitive : scene.primitives)
+            if (primitive.source_node >= 0 && meshes_on[primitive.source_node] == 1 &&
+                static_cast<std::size_t>(primitive.source_node) < scene.nodes.size())
+                primitive.name = scene.nodes[static_cast<std::size_t>(primitive.source_node)].name;
     }
 
     const float effective_scale = options.asset_scale.value_or(1.0f);
@@ -832,7 +842,6 @@ int compile(const CompileOptions& requested_options) {
     metadata.applied_approximations = plan.approximations;
     metadata.selected_scene = scene.selected_scene >= 0 ? std::optional<int>(scene.selected_scene) : std::nullopt;
     metadata.requested_clip = options.animation_index;
-    metadata.target_profile = context.target_profile();
     metadata.package_name = options.package_name;
     for (const auto index : plan.animation_indices) metadata.emitted_clips.push_back(scene.animations[index].source_index);
     if (!compiler::build_glb_resources(scene, options, context, plan, graph, feature_status, error)) {
@@ -863,7 +872,7 @@ int compile(const CompileOptions& requested_options) {
     }
     resources = std::move(serialized.files);
     std::string report;
-    if (options.validate && emit_unit && !validation::validate_unit_v115(unit_path, report)) {
+    if (options.validate && emit_unit && !validation::validate_unit_v118(unit_path, report)) {
         cleanup_staging(staging);
         std::cerr << report << "\n";
         return 3;
@@ -871,7 +880,7 @@ int compile(const CompileOptions& requested_options) {
     for (const auto& part : scene.asset_definition.parts) {
         std::string part_report;
         if (options.validate && emit_unit &&
-            !validation::validate_unit_v115(staging / (part.name + ".unit"), part_report)) {
+            !validation::validate_unit_v118(staging / (part.name + ".unit"), part_report)) {
             cleanup_staging(staging);
             std::cerr << "part " << part.name << ": " << part_report << "\n";
             return 3;

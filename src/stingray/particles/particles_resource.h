@@ -8,7 +8,7 @@
 
 namespace dtglb::stingray::particles {
 
-// The game's particle effect resource (version 102) and its JSON description: effect settings, variables and
+// The game's particle effect resource (version 108) and its JSON description: effect settings, variables and
 // systems (particle channels, initializers, simulators, visualizers with vertex writers), named after the
 // Stingray particle editor's components. decode() and encode() are exact inverses for every effect the game ships.
 bool decode(const std::vector<std::uint8_t>& body, json::Value& effect, std::string& error);

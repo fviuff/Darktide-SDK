@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include "stingray/murmur_hash.h"
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -96,10 +97,16 @@ std::vector<float> bounded_sample_times(const std::vector<float>& candidates, st
     return result;
 }
 
-std::vector<std::uint8_t> build_core(const std::vector<State>&states,const std::vector<Entry>&entries,float duration,std::uint32_t file_size){
+// triggers {time, id32} sorted by time: each goes in before the first key read later than it (keys are ordered by the
+// time they are read, a little ahead of their own), as the game's clips have them
+std::vector<std::uint8_t> build_core(const std::vector<State>&states,const std::vector<Entry>&entries,float duration,std::uint32_t file_size,
+                                     const std::vector<std::pair<float,std::uint32_t>>& triggers={}){
     std::vector<std::uint8_t> out; append(out,std::uint32_t{0});append(out,std::uint32_t{0});append(out,static_cast<std::uint32_t>(states.size()));append(out,duration);append(out,file_size);append(out,std::uint32_t{0});append(out,std::uint16_t{7});
     for(const auto&s:states){for(float v:s.p)append(out,v);for(float v:s.q)append(out,v);for(float v:s.s)append(out,v);}
-    for(const auto&e:entries){append(out,subtype(e.path));append(out,e.bone);append(out,e.time);for(float v:e.values)append(out,v);}append(out,std::uint16_t{3});return out;
+    std::size_t next=0;
+    const auto put_triggers=[&](float until){for(;next<triggers.size()&&triggers[next].first<=until;++next){append(out,std::uint16_t{2});append(out,triggers[next].second);append(out,triggers[next].first);}};
+    for(const auto&e:entries){put_triggers(e.gate);append(out,subtype(e.path));append(out,e.bone);append(out,e.time);for(float v:e.values)append(out,v);}
+    put_triggers(std::numeric_limits<float>::infinity());append(out,std::uint16_t{3});return out;
 }
 }
 
@@ -242,9 +249,12 @@ bool build_skeletal_animation(const Scene&scene,const SkinInfo&skin,const Animat
     if(entries.size()>std::numeric_limits<std::uint32_t>::max()) {error="animation entry count exceeds native uint32 limit";return false;}
     std::unordered_map<std::uint32_t,std::vector<float>> prior; for(auto&e:entries){auto key=(static_cast<std::uint32_t>(e.bone)<<8)|static_cast<std::uint32_t>(e.path);auto& times=prior[key];e.gate=times.size()<2?0.0f:times[times.size()-2];times.push_back(e.time);}
     std::stable_sort(entries.begin(),entries.end(),[](const Entry&a,const Entry&b){if(a.gate!=b.gate)return a.gate<b.gate;if(order(a.path)!=order(b.path))return order(a.path)<order(b.path);if(a.bone!=b.bone)return a.bone<b.bone;return a.key<b.key;});
-    auto first=build_core(states,entries,duration,0);
+    std::vector<std::pair<float,std::uint32_t>> triggers;
+    for(const auto&[time,name]:source.triggers){if(!std::isfinite(time)||time<0){error="animation trigger time must be finite and non-negative";return false;}triggers.push_back({time,name_id32(name)});}
+    std::stable_sort(triggers.begin(),triggers.end(),[](const auto&a,const auto&b){return a.first<b.first;});
+    auto first=build_core(states,entries,duration,0,triggers);
     if(first.size()>std::numeric_limits<std::uint32_t>::max()) {error="animation body exceeds native uint32 size limit";return false;}
-    auto body=build_core(states,entries,duration,static_cast<std::uint32_t>(first.size()));
+    auto body=build_core(states,entries,duration,static_cast<std::uint32_t>(first.size()),triggers);
     if(body.size()!=first.size()){error="animation body size instability";return false;}
     auto cooked=wrap_cooked_resource("animation",resource_name,body);if(!validate_skeletal_animation(cooked,static_cast<std::uint32_t>(skin.joints.size()),error))return false;
     if(fit_options && !fits.empty()) {
@@ -288,7 +298,8 @@ bool validate_skeletal_animation(const std::vector<std::uint8_t>&cooked,std::uin
             if(!validate_boundary_groups(channel.second,std::move(initial),error))return false;
         }
         return true;
-    }if(t<4||t>6||p+6>body.size()){error="animation track header is invalid";return false;}auto bone=read<std::uint16_t>(body,p);p+=2;if(bone>=bones){error="animation track bone is out of range";return false;}const float time=read<float>(body,p);p+=4;if(!std::isfinite(time)||time<0||time>duration+1e-5f){error="animation record time is invalid";return false;}const std::size_t floats=t==5?4:3;if(p+floats*4>body.size()){error="animation track value is truncated";return false;}std::vector<float> value(floats);for(float&v:value){v=read<float>(body,p);p+=4;if(!std::isfinite(v)){error="animation record value is invalid";return false;}}const auto key=(static_cast<std::uint32_t>(bone)<<8)|t;auto& h=history[key];if(!h.empty()&&time<h.back()){error="animation track times decrease";return false;}channel_records[key].push_back({time,0,bone,t==4?AnimationPath::Translation:t==5?AnimationPath::Rotation:AnimationPath::Scale,h.size(),value});const float gate=h.size()<2?0.0f:h[h.size()-2];const int path_order=t==6?0:(t==5?1:2);const auto schedule=std::make_tuple(gate,path_order,bone,h.size());if(!first&&schedule<last_schedule){error="animation interleaving violates deterministic shared-cursor eligibility order";return false;}first=false;last_schedule=schedule;h.push_back(time);if(t==5){float norm=0;for(float v:value)norm+=v*v;if(std::abs(std::sqrt(norm)-1.0f)>1e-3f){error="animation quaternion is not normalized";return false;}auto q=std::array<float,4>{value[0],value[1],value[2],value[3]};auto pi=previous.find(key);if(pi!=previous.end()&&q[0]*pi->second[0]+q[1]*pi->second[1]+q[2]*pi->second[2]+q[3]*pi->second[3]<-1e-5f){error="animation quaternion sign continuity violated";return false;}previous[key]=q;}}error="animation terminator is missing";return false;
+    }if(t==2){if(p+8>body.size()){error="animation trigger is truncated";return false;}const float at=read<float>(body,p+4);p+=8;if(!std::isfinite(at)||at<0){error="animation trigger time is invalid";return false;}continue;}
+    if(t<4||t>6||p+6>body.size()){error="animation track header is invalid";return false;}auto bone=read<std::uint16_t>(body,p);p+=2;if(bone>=bones){error="animation track bone is out of range";return false;}const float time=read<float>(body,p);p+=4;if(!std::isfinite(time)||time<0||time>duration+1e-5f){error="animation record time is invalid";return false;}const std::size_t floats=t==5?4:3;if(p+floats*4>body.size()){error="animation track value is truncated";return false;}std::vector<float> value(floats);for(float&v:value){v=read<float>(body,p);p+=4;if(!std::isfinite(v)){error="animation record value is invalid";return false;}}const auto key=(static_cast<std::uint32_t>(bone)<<8)|t;auto& h=history[key];if(!h.empty()&&time<h.back()){error="animation track times decrease";return false;}channel_records[key].push_back({time,0,bone,t==4?AnimationPath::Translation:t==5?AnimationPath::Rotation:AnimationPath::Scale,h.size(),value});const float gate=h.size()<2?0.0f:h[h.size()-2];const int path_order=t==6?0:(t==5?1:2);const auto schedule=std::make_tuple(gate,path_order,bone,h.size());if(!first&&schedule<last_schedule){error="animation interleaving violates deterministic shared-cursor eligibility order";return false;}first=false;last_schedule=schedule;h.push_back(time);if(t==5){float norm=0;for(float v:value)norm+=v*v;if(std::abs(std::sqrt(norm)-1.0f)>1e-3f){error="animation quaternion is not normalized";return false;}auto q=std::array<float,4>{value[0],value[1],value[2],value[3]};auto pi=previous.find(key);if(pi!=previous.end()&&q[0]*pi->second[0]+q[1]*pi->second[1]+q[2]*pi->second[2]+q[3]*pi->second[3]<-1e-5f){error="animation quaternion sign continuity violated";return false;}previous[key]=q;}}error="animation terminator is missing";return false;
 }
 
 bool write_skeletal_animation(const BuiltAnimation&a,const std::filesystem::path&path,std::string&error){if(a.cooked.empty()){error="animation is empty";return false;}std::error_code ec;std::filesystem::create_directories(path.parent_path(),ec);std::ofstream f(path,std::ios::binary);if(!f){error="cannot open animation output: "+path.string();return false;}f.write(reinterpret_cast<const char*>(a.cooked.data()),static_cast<std::streamsize>(a.cooked.size()));if(!f){error="failed writing animation: "+path.string();return false;}return true;}

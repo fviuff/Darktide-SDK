@@ -3,7 +3,7 @@
 #include "compiler/loose_textures.h"
 #include "compiler/particles_builder.h"
 #include "compiler/source_queries.h"
-#include "stingray/unit/unit_v115.h"
+#include "stingray/unit/unit_v118.h"
 #include "stingray/bones/bones_writer.h"
 #include "stingray/murmur_hash.h"
 #include "stingray/resource_name.h"
@@ -65,45 +65,51 @@ bool apply_reference_bones(const Scene& source, std::size_t skin_index,
             }
         return false;
     }
+    // joints match reference bones by IdString32: the game's BONES keep only the hashes
     std::vector<std::uint32_t> source_to_reference;
-    std::vector<std::string> target_names = reference.names;
+    const auto reference_index = [&](const std::string& name) {
+        const auto found = std::find(reference.hashes.begin(), reference.hashes.end(), stingray::id32_from_id64(name));
+        return found == reference.hashes.end() ? -1 : static_cast<int>(found - reference.hashes.begin());
+    };
+    std::vector<std::string> target_names(reference.hashes.size());
     std::size_t matched = 0;
     for (const auto& name : source_names)
-        if (std::find(reference.names.begin(), reference.names.end(), name) != reference.names.end()) ++matched;
+        if (const int index = reference_index(name); index >= 0) {
+            ++matched;
+            target_names[static_cast<std::size_t>(index)] = name;
+        }
     if (!source_names.empty() && matched == 0) {
-        error = "no source skin joint matches reference BONES (" + std::to_string(reference.names.size()) +
-            " names, e.g. " + reference.names.front() + "); fit the rig to the skeleton or pick another one";
+        error = "no source skin joint matches reference BONES (" + std::to_string(reference.hashes.size()) +
+            " bones" + (reference.names.front().empty() ? std::string() : ", e.g. " + reference.names.front()) +
+            "); fit the rig to the skeleton or pick another one";
         return false;
     }
-    if (!source_names.empty() && (matched < reference.names.size() || matched < source_names.size())) {
+    if (!source_names.empty() && (matched < reference.hashes.size() || matched < source_names.size())) {
         // same as how the game does gloves and such, they all ship their own tiny bones file
         // Retail-gear style: an owned BONES with the matched joints in reference order,
         // followed by the rig's own extra joints (cloth, jiggle, holders) in source order.
         // Matched joints follow the parent's same-named nodes when linked; extras ride along.
         subset = true;
         std::vector<std::uint32_t> matched_reference;
-        for (const auto& name : source_names) {
-            const auto found = std::find(reference.names.begin(), reference.names.end(), name);
-            if (found != reference.names.end())
-                matched_reference.push_back(static_cast<std::uint32_t>(found - reference.names.begin()));
-        }
+        for (const auto& name : source_names)
+            if (const int index = reference_index(name); index >= 0) matched_reference.push_back(static_cast<std::uint32_t>(index));
         std::vector<std::uint32_t> sorted = matched_reference;
         std::sort(sorted.begin(), sorted.end());
+        std::vector<std::string> reference_order = std::move(target_names);
         target_names.clear();
-        for (const auto index : sorted) target_names.push_back(reference.names[index]);
+        for (const auto index : sorted) target_names.push_back(reference_order[index]);
         std::uint32_t next_extra = static_cast<std::uint32_t>(sorted.size());
         for (const auto& name : source_names) {
-            const auto found = std::find(reference.names.begin(), reference.names.end(), name);
-            if (found == reference.names.end()) {
+            const int index = reference_index(name);
+            if (index < 0) {
                 target_names.push_back(name);
                 source_to_reference.push_back(next_extra++);
             } else {
-                const auto index = static_cast<std::uint32_t>(found - reference.names.begin());
                 source_to_reference.push_back(static_cast<std::uint32_t>(
-                    std::lower_bound(sorted.begin(), sorted.end(), index) - sorted.begin()));
+                    std::lower_bound(sorted.begin(), sorted.end(), static_cast<std::uint32_t>(index)) - sorted.begin()));
             }
         }
-    } else if (!stingray::bones::map_bone_names(source_names, reference.names, source_to_reference, error)) {
+    } else if (!stingray::bones::map_bone_names(source_names, reference.hashes, source_to_reference, error)) {
         return false;
     }
 
@@ -308,6 +314,7 @@ bool build_glb_resources(const Scene& source, const app::CompileOptions& options
             unit_options.animation_state_machine_resource = unit_key.name;
         unit_options.material_override = options.material_override;
         unit_options.material_layers = options.material_layers;
+        unit_options.multi_material_meshes = options.node_named_meshes;
         unit_options.authored_physics = options.physics;
         unit_options.ragdoll_handoff = main && !plan.ragdoll_event.empty();
         if (main && options.physics && options.fitted_physics)
@@ -431,7 +438,7 @@ bool build_glb_resources(const Scene& source, const app::CompileOptions& options
             unit_options.light_ies[light.source_node] = stingray::resource_name_hash(key.name);
         }
         stingray::unit::UnitResource unit;
-        if (!stingray::unit::build_unit_v115(unit_scene, unit, error, unit_options)) {
+        if (!stingray::unit::build_unit_v118(unit_scene, unit, error, unit_options)) {
             if (!main) error = "part '" + stem + "': " + error;
             return false;
         }
@@ -638,6 +645,7 @@ bool build_glb_resources(const Scene& source, const app::CompileOptions& options
             state.empty = planned.empty;
             state.additive = planned.additive;
             state.events_at = planned.events_at;
+            state.scripts_at = planned.scripts_at;
             state.exit_event = planned.exit_event;
             state.exit_blend = planned.exit_blend;
             return true;

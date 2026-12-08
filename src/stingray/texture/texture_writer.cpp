@@ -719,6 +719,16 @@ bool mip_image(std::uint32_t dxgi_format, std::uint32_t width, std::uint32_t hei
         ? DirectX::Decompress(mip, rgba, converted)
         : DirectX::Convert(mip, rgba, DirectX::TEX_FILTER_FORCE_NON_WIC, DirectX::TEX_THRESHOLD_DEFAULT, converted);
     if (FAILED(hr)) { error = "DirectXTex could not decode the mip"; return false; }
+    // two-channel formats (BC5) decompress to R8G8 whatever format was asked for: widened to RGBA here
+    DirectX::ScratchImage widened;
+    if (converted.GetImage(0, 0, 0)->format != rgba) {
+        if (FAILED(DirectX::Convert(*converted.GetImage(0, 0, 0), rgba, DirectX::TEX_FILTER_FORCE_NON_WIC,
+                                    DirectX::TEX_THRESHOLD_DEFAULT, widened))) {
+            error = "DirectXTex could not widen the mip to RGBA";
+            return false;
+        }
+        converted = std::move(widened);
+    }
     const DirectX::Image& image = *converted.GetImage(0, 0, 0);
     out.width = width;
     out.height = height;
@@ -732,6 +742,50 @@ bool mip_image(std::uint32_t dxgi_format, std::uint32_t width, std::uint32_t hei
 #endif
 }
 
+bool write_dds(std::uint32_t dxgi_format, std::uint32_t width, std::uint32_t height,
+               const std::vector<std::vector<std::uint8_t>>& mips, bool srgb, const std::filesystem::path& path,
+               std::string& error) {
+#ifdef DTGLB_USE_DIRECTXTEX
+    DXGI_FORMAT format = static_cast<DXGI_FORMAT>(dxgi_format);
+    if (srgb) format = DirectX::MakeSRGB(format);
+    std::vector<DirectX::Image> images;
+    std::uint32_t w = width, h = height;
+    for (const auto& data : mips) {
+        DirectX::Image mip{};
+        mip.format = format;
+        mip.width = w;
+        mip.height = h;
+        if (FAILED(DirectX::ComputePitch(format, w, h, mip.rowPitch, mip.slicePitch)) || mip.slicePitch > data.size()) break;
+        mip.pixels = const_cast<std::uint8_t*>(data.data());
+        images.push_back(mip);
+        if (w == 1 && h == 1) break;
+        w = std::max(1u, w / 2);
+        h = std::max(1u, h / 2);
+    }
+    if (images.empty()) { error = "mip data doesn't match its format and size"; return false; }
+    DirectX::TexMetadata meta{};
+    meta.width = width;
+    meta.height = height;
+    meta.depth = 1;
+    meta.arraySize = 1;
+    meta.mipLevels = images.size();
+    meta.format = format;
+    meta.dimension = DirectX::TEX_DIMENSION_TEXTURE2D;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    // always the DX10 header: Stingray's DDS reader takes it for every format, not the legacy BC5U/BC4U four-cc codes
+    if (FAILED(DirectX::SaveToDDSFile(images.data(), images.size(), meta, DirectX::DDS_FLAGS_FORCE_DX10_EXT, path.c_str()))) {
+        error = "could not write " + path.string();
+        return false;
+    }
+    return true;
+#else
+    (void)dxgi_format; (void)width; (void)height; (void)mips; (void)srgb; (void)path;
+    error = "writing DDS files needs the DirectXTex build";
+    return false;
+#endif
+}
+
 bool write_png(const ImageRGBA& image, const std::filesystem::path& path, std::string& error) {
 #if defined(_WIN32) && defined(DTGLB_USE_DIRECTXTEX)
     const HRESULT coinit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -740,9 +794,10 @@ bool write_png(const ImageRGBA& image, const std::filesystem::path& path, std::s
                                 static_cast<std::size_t>(image.width) * image.height * 4, const_cast<std::uint8_t*>(image.pixels.data())};
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
+    // COM stays initialized: DirectXTex keeps its WIC factory for the process, so a later write would use a factory
+    // of an uninitialized COM
     const HRESULT hr = DirectX::SaveToWICFile(source, DirectX::WIC_FLAGS_FORCE_SRGB, DirectX::GetWICCodec(DirectX::WIC_CODEC_PNG),
                                               path.c_str());
-    if (coinit == S_OK || coinit == S_FALSE) CoUninitialize();
     if (FAILED(hr)) { error = "could not write " + path.string(); return false; }
     return true;
 #elif defined(_WIN32)

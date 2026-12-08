@@ -1,4 +1,5 @@
 #pragma once
+#include "scene/asset_definition.h"
 #include "stingray/animation/animation_fitter.h"
 #include "stingray/physics/physx_cooking.h"
 #include <filesystem>
@@ -37,6 +38,7 @@ struct StateMachineStateOption {
     std::vector<std::pair<std::string, float>> mask;
     bool additive = false;
     std::vector<std::pair<float, std::string>> events_at;   // seconds into the clip -> state machine event
+    std::vector<std::pair<float, std::string>> scripts_at;  // seconds into the clip -> script trigger (Lua callbacks)
     std::string exit_event;                                 // sent when exit_blend seconds are left
     float exit_blend = 0.2f;
 };
@@ -67,6 +69,12 @@ inline const char* output_kind_name(OutputKind kind) {
 }
 struct CompileOptions {
     std::filesystem::path input;
+    // replaces what the input's extras describe (a source unit's physics, LODs, render flags, flow...), by node
+    // number in the input
+    std::optional<AssetDefinition> asset_definition;
+    // meshes named after their node and a node's primitives joined into one mesh with a batch per material (Stingray's
+    // unit compiler), instead of one mesh per primitive named <node>_p<n>
+    bool node_named_meshes = false;
     std::filesystem::path output_dir;
     std::string material_override;
     std::optional<std::string> material_variant;

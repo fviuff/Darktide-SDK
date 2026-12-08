@@ -14,7 +14,7 @@ namespace dtglb::stingray::particles {
 namespace {
 using json::Value;
 
-constexpr std::uint32_t kVersion = 102;
+constexpr std::uint32_t kVersion = 108;
 constexpr std::uint32_t kNone = 0xffffffffu;
 constexpr std::size_t kEffectHeader = 0x2c, kSystemHeader = 0x240, kCurve = 0x54, kGradient = 0xa4, kMaxChannels = 16;
 
@@ -35,7 +35,7 @@ std::string hex_bytes(const std::uint8_t* data, std::size_t size) {
 
 // ---------------------------------------------------------------------------------------------------------
 // Field layouts. Ch = byte offset of a particle channel (0xffffffff = none),
-// written as the channel's name; Vtx = byte offset into the visualizer's vertex, written as the vertex
+// written as the channel's name; Vtx = index of one of the visualizer's vertex channels, written as the vertex
 // channel's name. State and Self are filled in by the encoder (runtime scratch offset, own system index).
 enum class Kind { Ch, Vtx, U32, I32, F32, U8, Bool8, Bool32, Curve, Gradient, Vec3, Id32, Id64, Pad, Bytes, State, Self, Const };
 struct Field { Kind kind; const char* name; std::size_t size = 0; std::uint32_t value = 0; };
@@ -179,7 +179,7 @@ const std::vector<OpSpec>& writer_specs() {
         {"rotation_align_to_velocity", {CH("velocity"), VX("tangent")}},
         {"uv_tile", {CH("frame"), VX("destination"), U("field_08")}},
         {"hdr_color", {CH("age"), CH("life"), C("opacity"), G("gradient"), VX("destination"), U("luminance"), CH("luminance_source")}},
-        {"rotation_3d_from_2d", {CH("rotation"), VX("tangent"), VX("binormal")}},
+        {"rotation_3d_from_2d", {VX("rotation"), VX("tangent"), VX("binormal")}},
         {"tangent_to_next", {VX("tangent"), VX("ribbon_distance"), CH("position"), CH("leap_number"), U("anchored_uv")}},
         {"snap_to_translation", {VX("ribbon_distance"), CH("position"), U("anchored_uv")}},
         {"local_age", {VX("destination"), U("component"), CH("age"), CH("life")}},
@@ -196,34 +196,38 @@ int find_spec(const std::vector<OpSpec>& specs, const std::string& name) {
     return -1;
 }
 
-// Visualizers: header fields, a block of up to 10 vertex channels, the vertex stride, then the writer list.
+// Visualizers: header fields, the vertex channels, the writer count, offset and the payload size, then the
+// writer list. Billboards and ribbons list their channels as {particle vertex stream id32, type} after a 0x40-byte
+// header (count, 0x40, writer count, writer offset, 0, size, size, tail); lights and meshes keep 10 descriptor slots
+// {component, type, set, own index, 0}. Writers name vertex channels by index.
 struct VisualizerSpec {
     const char* name;
     Layout before;               // fields before the channel count
-    Layout after;                // fields between the channel block and the vertex stride
+    Layout after;                // fields between the channel block and the writer count (descriptor slots only)
     std::size_t channels_at;     // payload offset of the channel count
-    Layout tail;                 // fields after the payload size, up to the writers (and mesh material entries)
+    Layout tail;                 // fields after the payload size, up to the channels (streams) or the writers
+    bool streams;                // channels as particle vertex streams
 };
 const VisualizerSpec kVisualizers[4] = {
-    {"billboard", {{Kind::Const, "hash"}, CONST(0), RES("material"), CONST(1), B("sort"), U("mode")}, {}, 0x1c,
-     {U("field_f8"), PAD(4)}},
+    {"billboard", {ID("hash"), CONST(0), RES("material"), CONST(1), B("sort"), U("mode")}, {}, 0x1c,
+     {U("field_f8"), PAD(4)}, true},
     {"light", {}, {U("light_type"), U("flags"), F("falloff_start"), F("falloff_end"), F("spot_angle_start"), F("spot_angle_end"),
-                   F("volumetric_intensity"), F("field_e8")}, 0x00, {PAD(4)}},
+                   F("volumetric_intensity"), F("field_e8")}, 0x00, {PAD(4)}, false},
     {"mesh", {RES("unit"), U("field_08"), {Kind::Const, "material_count"}, RES("field_10"), CONST(0x100), U("flag_1c")}, {}, 0x20,
-     {U("field_fc")}},
-    {"ribbon", {{Kind::Const, "hash"}, CONST(0), RES("material"), CONST(1), U("field_14")}, {}, 0x18,
-     {PAD(4), CH("leap_number"), PAD(4)}},
+     {U("field_fc"), PAD(4)}, false},
+    {"ribbon", {ID("hash"), CONST(0), RES("material"), CONST(1), U("field_14")}, {}, 0x18,
+     {PAD(4), CH("leap_number"), PAD(4)}, true},
 };
+constexpr std::uint32_t kStreamsAt = 0x40;
 const Layout& gpu_layout() {
     static const Layout layout = {
         ID("name"), CONST(0), RES("material"), ID("name_2"), CONST(0), RES("material_2"), ID("name_3"), CONST(0), RES("material_3"),
         PAD(16), ID("field_40"), ID("field_44"), ID("field_48"), CONST(0), U("flags_50"), U("field_54"), U("field_58"),
         F("field_5c"), F("field_60"), F("field_64"), F("field_68"), F("field_6c"), U("field_70"), U("field_74"), U("field_78"),
-        U("field_7c"), ID("field_80"), U("field_84"), PAD(0x18), CONST(0xa8), PAD(4)};
+        U("field_7c"), ID("field_80"), U("field_84"), PAD(4), CONST(0x98), CONST(0x98), PAD(4)};
     return layout;
 }
-constexpr std::size_t kSizeAt[] = {0xf4, 0xf8, 0xf8, 0xf0, 0xa0};
-constexpr std::uint32_t kVertexTypeSize[] = {4, 8, 12, 16, 4};
+constexpr std::size_t kSizeAt[] = {0x30, 0xf4, 0xf4, 0x2c, 0x90};
 const char* const kVertexTypes[] = {"float1", "float2", "float3", "float4", "ubyte4"};
 const char* component_name(std::uint32_t component) {
     switch (component) {
@@ -237,7 +241,32 @@ const char* component_name(std::uint32_t component) {
 }
 
 using Descriptor = std::array<std::uint32_t, 3>;   // component, type, set
-std::uint32_t visualizer_hash(int type, const std::vector<Descriptor>& vertex, std::uint32_t mode, std::uint64_t material) {
+// the particle vertex streams billboards and ribbons draw from (engine names r_particles_<name>_vertex_stream), with
+// the channel descriptor each stands for
+struct Stream { const char* name; Descriptor descriptor; };
+const Stream kStreams[] = {
+    {"position", {0, 2, 0}}, {"tangent", {2, 2, 0}}, {"binormal", {3, 2, 0}}, {"color", {6, 4, 0}}, {"uv_frame", {5, 0, 0}},
+    {"rotation", {5, 0, 1}}, {"id", {5, 0, 5}}, {"ribbon_distance", {5, 0, 6}}, {"pivot", {5, 2, 6}}, {"size", {5, 1, 7}},
+    {"age", {5, 0, 8}},
+};
+std::uint32_t stream_id(const Stream& stream) {
+    const std::string name = std::string("r_particles_") + stream.name + "_vertex_stream";
+    return static_cast<std::uint32_t>(murmur64(name.data(), name.size(), 0) >> 32);
+}
+const Stream* stream_of(const Descriptor& d) {
+    for (const auto& stream : kStreams) if (stream.descriptor == d) return &stream;
+    return nullptr;
+}
+const Stream* stream_with_id(std::uint32_t id) {
+    for (const auto& stream : kStreams) if (stream_id(stream) == id) return &stream;
+    return nullptr;
+}
+
+// A billboard's or ribbon's first word keys its material instance inside the effect: the engine gathers {owner, key,
+// material} of each (FUN_1403b2600) and makes one material instance per entry (FUN_1403a2080); it never computes the
+// key. The game's own effects keep theirs ("hash"); a visualizer without one gets this key, from the material and
+// the layout features (tangent, binormal, colour, rotation, pivot, billboard mode bit 0).
+std::uint32_t visualizer_key(int type, const std::vector<Descriptor>& vertex, std::uint32_t mode, std::uint64_t material) {
     std::uint8_t flags[8] = {};
     for (const auto& channel : vertex) {
         if (channel[0] == 2) flags[0] = 1;
@@ -251,6 +280,11 @@ std::uint32_t visualizer_hash(int type, const std::vector<Descriptor>& vertex, s
     std::uint64_t k = murmur64(flags, 8, 0) * m;
     k = (k ^ (k >> 47)) * m;
     return static_cast<std::uint32_t>(((k ^ material) * m) >> 32);
+}
+std::uint64_t layout_fingerprint(std::uint64_t material, std::uint32_t mode, const std::vector<Descriptor>& vertex) {
+    std::vector<std::uint32_t> words = {static_cast<std::uint32_t>(material), static_cast<std::uint32_t>(material >> 32), mode};
+    for (const auto& d : vertex) words.insert(words.end(), d.begin(), d.end());
+    return murmur64(words.data(), words.size() * 4, 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -351,18 +385,11 @@ struct Channels {
 };
 
 struct VertexLayout {
-    std::vector<std::uint32_t> offsets;
-    std::vector<std::string> names;
-    std::uint32_t stride = 0;
-    Value reference(std::uint32_t offset, const std::string& where) const {
-        if (offset == kNone) return Value();
-        for (std::size_t i = 0; i < offsets.size(); ++i)
-            if (offsets[i] == offset) return Value::of(names[i]);
-        for (std::size_t i = 0; i < offsets.size(); ++i) {
-            const auto end = i + 1 < offsets.size() ? offsets[i + 1] : stride;
-            if (offset > offsets[i] && offset < end) return Value::of(names[i] + "+" + std::to_string(offset - offsets[i]));
-        }
-        fail(where + ": vertex offset " + std::to_string(offset) + " is outside the vertex");
+    std::vector<std::string> names;   // by channel index
+    Value reference(std::uint32_t index, const std::string& where) const {
+        if (index == kNone) return Value();
+        if (index >= names.size()) fail(where + ": vertex channel " + std::to_string(index) + " of " + std::to_string(names.size()));
+        return Value::of(names[index]);
     }
 };
 
@@ -503,8 +530,20 @@ Value read_simulator(const In& in, std::uint32_t op, std::size_t at, std::size_t
     return out;
 }
 
-void read_vertex_block(const In& in, std::size_t at, int type, std::vector<Descriptor>& descriptors, VertexLayout& vertex,
-                       Value& out, const std::string& where) {
+void add_vertex_channel(const Descriptor& d, std::map<std::string, int>& seen, VertexLayout& vertex, Value& list) {
+    auto channel = Value::object();
+    channel.set("component", Value::of(std::string(component_name(d[0]))));
+    channel.set("type", Value::of(std::string(kVertexTypes[d[1]])));
+    channel.set("set", number(d[2]));
+    list.push(std::move(channel));
+    std::string name = component_name(d[0]);
+    if (d[0] == 5) name += std::to_string(d[2]);
+    if (seen[name]++) name += "_" + std::to_string(seen[name]);
+    vertex.names.push_back(name);
+}
+
+// descriptor slots (lights, meshes): count, then 10 slots {component, type, set, own index, 0}
+void read_vertex_slots(const In& in, std::size_t at, VertexLayout& vertex, Value& out, const std::string& where) {
     const auto count = in.u32(at);
     if (count > 10) fail(where + ": " + std::to_string(count) + " vertex channels");
     auto list = Value::array();
@@ -512,32 +551,36 @@ void read_vertex_block(const In& in, std::size_t at, int type, std::vector<Descr
     for (std::uint32_t i = 0; i < 10; ++i) {
         const auto d_at = at + 4 + 0x14 * i;
         const Descriptor d = {in.u32(d_at), in.u32(d_at + 4), in.u32(d_at + 8)};
-        if (in.u32(d_at + 12) || in.u32(d_at + 16)) fail(where + ": vertex channel slot " + std::to_string(i));
+        if (in.u32(d_at + 16)) fail(where + ": vertex channel slot " + std::to_string(i));
         if (i >= count) {
-            if (d[0] || d[1] || d[2]) fail(where + ": unused vertex channel slot is not empty");
+            if (d[0] || d[1] || d[2] || in.u32(d_at + 12)) fail(where + ": unused vertex channel slot is not empty");
             continue;
         }
         if (d[1] > 4 || !component_name(d[0])) fail(where + ": vertex channel " + std::to_string(i));
-        descriptors.push_back(d);
-        auto channel = Value::object();
-        channel.set("component", Value::of(std::string(component_name(d[0]))));
-        channel.set("type", Value::of(std::string(kVertexTypes[d[1]])));
-        channel.set("set", number(d[2]));
-        list.push(std::move(channel));
-        std::string name = component_name(d[0]);
-        if (d[0] == 5) name += std::to_string(d[2]);
-        if (seen[name]++) name += "_" + std::to_string(seen[name]);
-        vertex.offsets.push_back(vertex.stride);
-        vertex.names.push_back(name);
-        vertex.stride += kVertexTypeSize[d[1]];
+        if (in.u32(d_at + 12) != i) fail(where + ": vertex channel " + std::to_string(i) + " has index " + std::to_string(in.u32(d_at + 12)));
+        add_vertex_channel(d, seen, vertex, list);
     }
-    (void)type;
+    out.set("vertex", std::move(list));
+}
+
+// particle vertex streams (billboards, ribbons): count entries {stream id32, type} at the payload's kStreamsAt
+void read_vertex_streams(const In& in, std::size_t at, std::uint32_t count, VertexLayout& vertex, Value& out,
+                         const std::string& where) {
+    auto list = Value::array();
+    std::map<std::string, int> seen;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto* stream = stream_with_id(in.u32(at + 8 * i));
+        if (!stream) fail(where + ": vertex channel " + std::to_string(i) + " is no particle vertex stream (" + hex(in.u32(at + 8 * i), 8) + ")");
+        if (in.u32(at + 8 * i + 4) != stream->descriptor[1]) fail(where + ": the " + stream->name + " stream has another type");
+        add_vertex_channel(stream->descriptor, seen, vertex, list);
+    }
     out.set("vertex", std::move(list));
 }
 
 std::size_t writer_count_at(int type) {
     const auto& spec = kVisualizers[type];
-    return spec.channels_at + 4 + 10 * 0x14 + layout_size(spec.after) + 4;
+    if (spec.streams) return spec.channels_at + 8;
+    return spec.channels_at + 4 + 10 * 0x14 + layout_size(spec.after);
 }
 
 Value read_visualizer(const In& in, std::size_t record, std::size_t end, const ReadContext& base, const std::string& where) {
@@ -553,22 +596,31 @@ Value read_visualizer(const In& in, std::size_t record, std::size_t end, const R
     const auto& spec = kVisualizers[type];
     out.set("type", Value::of(std::string(spec.name)));
     read_fields(in, p, spec.before, base, out, where);
-    std::vector<Descriptor> descriptors;
     VertexLayout vertex;
-    read_vertex_block(in, p + spec.channels_at, type, descriptors, vertex, out, where);
-    const std::size_t after_at = p + spec.channels_at + 4 + 10 * 0x14;
-    read_fields(in, after_at, spec.after, base, out, where);
-    const std::size_t stride_at = after_at + layout_size(spec.after);
-    if (in.u32(stride_at) != vertex.stride) fail(where + ": vertex stride differs from its channels");
-    const auto writers = in.u32(stride_at + 4), first = in.u32(stride_at + 8), size = in.u32(stride_at + 12);
+    std::size_t count_at = p + writer_count_at(type);
+    if (!spec.streams) {
+        read_vertex_slots(in, p + spec.channels_at, vertex, out, where);
+        read_fields(in, p + spec.channels_at + 4 + 10 * 0x14, spec.after, base, out, where);
+    } else if (in.u32(p + spec.channels_at + 4) != kStreamsAt) {
+        fail(where + ": vertex streams start at " + std::to_string(in.u32(p + spec.channels_at + 4)));
+    }
+    const auto writers = in.u32(count_at), first = in.u32(count_at + 4);
+    std::size_t at = count_at + 8;
+    if (spec.streams) {
+        if (in.u32(at)) fail(where + ": byte " + std::to_string(at) + " (padding) is set");
+        at += 4;
+        if (in.u32(at + 4) != in.u32(at)) fail(where + ": the two record sizes differ");
+    }
+    const auto size = in.u32(at);
     if (p + size != end) fail(where + ": record size");
-    std::size_t at = stride_at + 16;
+    at += spec.streams ? 8 : 4;
     read_fields(in, at, spec.tail, base, out, where);
     at += layout_size(spec.tail);
-    if (type == 0 || type == 3) {
-        const auto material = in.u64(p + 8);
-        const auto mode = type == 0 ? in.u32(p + 0x18) : 0u;
-        if (in.u32(p) != visualizer_hash(type, descriptors, mode, material)) fail(where + ": " + spec.name + " hash differs");
+    if (spec.streams) {
+        if (at != p + kStreamsAt) fail(where + ": header is " + std::to_string(at - p) + " bytes");
+        const auto count = in.u32(p + spec.channels_at);
+        read_vertex_streams(in, at, count, vertex, out, where);
+        at += 8ull * count;
     }
     if (type == 2) {
         const auto count = in.u32(p + 0x0c);
@@ -827,11 +879,15 @@ struct ChannelMap {
     }
 };
 
+// billboard / ribbon keys already given out in the effect: key -> material and vertex layout fingerprint
+using VisualizerKeys = std::map<std::uint32_t, std::uint64_t>;
+
 struct WriteContext {
     const ChannelMap* channels = nullptr;
     const ChannelMap* vertex = nullptr;
     std::uint32_t system = 0;
     std::uint32_t state = 0;
+    VisualizerKeys* keys = nullptr;
 };
 
 void write_points(Out& out, const Value& x, std::size_t n, const std::string& where) {
@@ -914,7 +970,7 @@ void write_visualizer(Out& out, const Value& v, const WriteContext& base, const 
     const std::size_t p = out.b.size();
     if (type == 4) { write_fields(out, v, gpu_layout(), base, where); return; }
     const auto& spec = kVisualizers[type];
-    // vertex channels first: the hash and the writers need them
+    // vertex channels first: the writers name them
     const auto& channel_list = list(v, "vertex", where);
     if (channel_list.items.size() > 10) fail(where + ": up to 10 vertex channels");
     std::vector<Descriptor> descriptors;
@@ -930,36 +986,64 @@ void write_visualizer(Out& out, const Value& v, const WriteContext& base, const 
         if (c == 99 || t == 99)
             fail(where + ": a vertex channel has a component (position, tangent, binormal, texcoord, color) and a type (float1..float4, ubyte4)");
         const auto set = as_u32(member(channel, "set", where), where + ".set");
-        descriptors.push_back({c, t, set});
+        const Descriptor d = {c, t, set};
+        if (spec.streams && !stream_of(d)) {
+            std::string streams;
+            for (const auto& stream : kStreams)
+                streams += std::string(streams.empty() ? "" : ", ") + stream.name + " (" + component_name(stream.descriptor[0]) + " " +
+                           kVertexTypes[stream.descriptor[1]] + " set " + std::to_string(stream.descriptor[2]) + ")";
+            fail(where + ": " + spec.name + "s draw from the particle vertex streams " + streams);
+        }
         std::string name = component_name(c);
         if (c == 5) name += std::to_string(set);
         if (seen[name]++) name += "_" + std::to_string(seen[name]);
-        vertex.offset[name] = vertex.stride;
-        vertex.stride += kVertexTypeSize[t];
+        vertex.offset[name] = static_cast<std::uint32_t>(descriptors.size());
+        descriptors.push_back(d);
     }
     const Value* materials = type == 2 ? &list(v, "materials", where) : nullptr;
-    write_fields(out, v, spec.before, base, where);
-    if (type == 0 || type == 3) {
+    if (spec.streams) {
+        out.u32(0);
+        write_fields(out, v, Layout(spec.before.begin() + 1, spec.before.end()), base, where);
         const auto material = as_id(member(v, "material", where), 16, where + ".material");
         const auto mode = type == 0 ? as_u32(member(v, "mode", where), where + ".mode") : 0u;
-        out.put32(p, visualizer_hash(type, descriptors, mode, material));
+        const auto fingerprint = layout_fingerprint(material, type == 0 ? mode & 1 : 0, descriptors);
+        std::uint32_t key = visualizer_key(type, descriptors, mode, material);
+        if (const auto* given = v.find("hash"); given && given->kind != Value::Kind::Null && !(given->is_string() && given->string.empty())) {
+            const auto stored = static_cast<std::uint32_t>(as_id(*given, 8, where + ".hash"));
+            const auto used = base.keys ? base.keys->find(stored) : VisualizerKeys::iterator();
+            if (!base.keys || used == base.keys->end() || used->second == fingerprint) key = stored;
+        }
+        if (base.keys) (*base.keys)[key] = fingerprint;
+        out.put32(p, key);
+    } else {
+        write_fields(out, v, spec.before, base, where);
     }
     if (type == 2) out.put32(p + 0x0c, static_cast<std::uint32_t>(materials->items.size()));
     out.u32(static_cast<std::uint32_t>(descriptors.size()));
-    for (std::size_t i = 0; i < 10; ++i) {
-        if (i < descriptors.size()) { out.u32(descriptors[i][0]); out.u32(descriptors[i][1]); out.u32(descriptors[i][2]); }
-        else out.zeros(12);
-        out.zeros(8);
+    if (spec.streams) {
+        out.u32(kStreamsAt);
+    } else {
+        for (std::size_t i = 0; i < 10; ++i) {
+            if (i < descriptors.size()) {
+                out.u32(descriptors[i][0]); out.u32(descriptors[i][1]); out.u32(descriptors[i][2]); out.u32(static_cast<std::uint32_t>(i));
+            } else {
+                out.zeros(16);
+            }
+            out.zeros(4);
+        }
+        write_fields(out, v, spec.after, base, where);
     }
-    write_fields(out, v, spec.after, base, where);
-    out.u32(vertex.stride);
     const auto& writers = list(v, "writers", where);
     out.u32(static_cast<std::uint32_t>(writers.items.size()));
     const std::size_t first_at = out.b.size();
     out.u32(0);
+    if (spec.streams) out.zeros(4);
     const std::size_t size_at = out.b.size();
     out.u32(0);
+    if (spec.streams) out.u32(0);
     write_fields(out, v, spec.tail, base, where);
+    if (spec.streams)
+        for (const auto& d : descriptors) { out.u32(stream_id(*stream_of(d))); out.u32(d[1]); }
     if (materials)
         for (const auto& entry : materials->items) {
             out.u64(as_id(member(entry, "slot", where), 16, where + ".materials.slot"));
@@ -974,10 +1058,12 @@ void write_visualizer(Out& out, const Value& v, const WriteContext& base, const 
         out.u32(static_cast<std::uint32_t>(op));
         write_fields(out, writers.items[i], writer_specs()[op].layout, context, wwhere);
     }
-    out.put32(size_at, static_cast<std::uint32_t>(out.b.size() - p));
+    const auto size = static_cast<std::uint32_t>(out.b.size() - p);
+    out.put32(size_at, size);
+    if (spec.streams) out.put32(size_at + 4, size);
 }
 
-void write_system(Out& out, const Value& v, std::uint32_t index, const std::string& where) {
+void write_system(Out& out, const Value& v, std::uint32_t index, VisualizerKeys& keys, const std::string& where) {
     const std::size_t s = out.b.size();
     out.zeros(kSystemHeader);
     out.put32(s, static_cast<std::uint32_t>(as_id(member(v, "name", where), 8, where + ".name")));
@@ -1024,7 +1110,7 @@ void write_system(Out& out, const Value& v, std::uint32_t index, const std::stri
             std::memcpy(&out.b[s + at], curve.b.data(), kCurve);
         }
     }
-    WriteContext context{&channels, nullptr, index, 0};
+    WriteContext context{&channels, nullptr, index, 0, &keys};
     const auto& inits = list(v, "initializers", where);
     out.put32(s + 0x214, static_cast<std::uint32_t>(inits.items.size()));
     out.put32(s + 0x218, static_cast<std::uint32_t>(kSystemHeader));
@@ -1117,7 +1203,7 @@ void collect_references(const Value& v, std::vector<Reference>& out) {
 bool decode(const std::vector<std::uint8_t>& body, json::Value& effect, std::string& error) {
     try {
         const In in{body};
-        if (in.u32(0) != kVersion) fail("not a version 102 particles resource");
+        if (in.u32(0) != kVersion) fail("not a version 108 particles resource");
         effect = Value::object();
         effect.set("life_time", float_value(in.f32(0x04)));
         effect.set("culling_distance", float_value(in.f32(0x08)));
@@ -1178,8 +1264,9 @@ bool encode(const json::Value& effect, std::vector<std::uint8_t>& body, std::str
         for (const auto& variable : variables.items)
             out.u32(static_cast<std::uint32_t>(as_id(member(variable, "name", "variables"), 8, "variables.name")));
         for (const auto& variable : variables.items) write_floats(out, member(variable, "value", "variables"), 3, "variables.value");
+        VisualizerKeys keys;
         for (std::size_t i = 0; i < systems.items.size(); ++i)
-            write_system(out, systems.items[i], static_cast<std::uint32_t>(i), "systems[" + std::to_string(i) + "]");
+            write_system(out, systems.items[i], static_cast<std::uint32_t>(i), keys, "systems[" + std::to_string(i) + "]");
         body = std::move(out.b);
         return true;
     } catch (const Failure& failure) {

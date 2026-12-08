@@ -40,7 +40,7 @@ struct Reader {
 struct GeometrySummary {
     std::uint32_t vertices = 0;
     std::uint32_t triangles = 0;
-    std::uint32_t slot_hash = 0;
+    std::vector<std::uint32_t> slot_hashes;
     bool skinned = false;
 };
 
@@ -273,37 +273,35 @@ bool validate_geometry(Reader& r,
         strides[i] = stride;
     }
 
-    const bool skinned = stream_count >= 6u && strides[stream_count - 2u] == 8u && strides.back() == 4u;
-    const std::uint32_t uv_count = skinned ? stream_count - 5u : stream_count - 3u;
-    if ((skinned && (uv_count < 1u || uv_count > 2u)) || (!skinned && (uv_count < 1u || uv_count > 7u))) {
+    std::uint32_t channel_count = 0;
+    if (!r.u32(channel_count) || channel_count != stream_count) {
+        report = "invalid: channel/stream count mismatch";
+        return false;
+    }
+    struct Declared { std::uint32_t component = 0, type = 0, set = 0, stream = 0; std::uint8_t instance = 0; };
+    std::vector<Declared> declared(channel_count);
+    for (auto& d : declared)
+        if (!r.u32(d.component) || !r.u32(d.type) || !r.u32(d.set) || !r.u32(d.stream) || !r.u8(d.instance)) {
+            report = "invalid: " + r.err;
+            return false;
+        }
+    // optional last streams: the vertex colour (4 normalised bytes), then the wrap deform binding (4 x u16)
+    const bool wrapped = declared.back().component == 9u;
+    const std::uint32_t after_colour = wrapped ? stream_count - 1u : stream_count;
+    const bool colored = after_colour > 0 && declared[after_colour - 1u].component == 6u;
+    const std::uint32_t core = colored ? after_colour - 1u : after_colour;
+    const bool skinned = core >= 6u && strides[core - 2u] == 8u && strides[core - 1u] == 4u;
+    const std::uint32_t uv_count = skinned ? core - 5u : core - 3u;
+    if (core < 4u || (skinned && (uv_count < 1u || uv_count > 2u)) || (!skinned && (uv_count < 1u || uv_count > 7u))) {
         report = "invalid: packed geometry stream profile is unsupported";
         return false;
     }
     for (std::uint32_t i = 0; i < stream_count; ++i) {
         std::uint32_t expected_stride = i < 2u ? 8u : 4u;
         if (skinned && i == 3u + uv_count) expected_stride = 8u;
+        if (wrapped && i == stream_count - 1u) expected_stride = 8u;
         if (strides[i] != expected_stride) {
             report = "invalid: packed vertex stream stride changed";
-            return false;
-        }
-        // Every stream is binary16 except the final UBYTE4 joint-index stream.
-        if (!(skinned && i + 1u == stream_count) &&
-            !finite_half_region(body, data_starts[i], data_sizes[i])) {
-            report = "invalid: packed vertex stream contains non-finite binary16 data";
-            return false;
-        }
-    }
-
-    std::uint32_t channel_count = 0;
-    if (!r.u32(channel_count) || channel_count != stream_count) {
-        report = "invalid: channel/stream count mismatch";
-        return false;
-    }
-    for (std::uint32_t i = 0; i < channel_count; ++i) {
-        std::uint32_t component = 0, type = 0, set = 0, stream_index = 0;
-        std::uint8_t is_instance = 0;
-        if (!r.u32(component) || !r.u32(type) || !r.u32(set) || !r.u32(stream_index) || !r.u8(is_instance)) {
-            report = "invalid: " + r.err;
             return false;
         }
         std::uint32_t expected_component = 5u, expected_type = 15u, expected_set = i - 3u;
@@ -312,9 +310,16 @@ bool validate_geometry(Reader& r,
         else if (i == 2) { expected_component = 1u; expected_type = 15u; expected_set = 0u; }
         else if (skinned && i == 3u + uv_count) { expected_component = 8u; expected_type = 17u; expected_set = 0u; }
         else if (skinned && i == 4u + uv_count) { expected_component = 7u; expected_type = 19u; expected_set = 0u; }
-        if (component != expected_component || type != expected_type || set != expected_set ||
-            stream_index != i || is_instance != 0) {
+        else if (colored && i == core) { expected_component = 6u; expected_type = 18u; expected_set = 0u; }
+        else if (wrapped && i == stream_count - 1u) { expected_component = 9u; expected_type = 8u; expected_set = 0u; }
+        const auto& d = declared[i];
+        if (d.component != expected_component || d.type != expected_type || d.set != expected_set || d.stream != i || d.instance != 0) {
             report = "invalid: packed vertex declaration changed";
+            return false;
+        }
+        // half-float streams (types 15 and 17) hold finite values; byte streams anything
+        if ((d.type == 15u || d.type == 17u) && !finite_half_region(body, data_starts[i], data_sizes[i])) {
+            report = "invalid: packed vertex stream contains non-finite binary16 data";
             return false;
         }
     }
@@ -344,37 +349,56 @@ bool validate_geometry(Reader& r,
     }
     r.p += index_data_size;
 
+    // batches: consecutive triangle ranges covering the geometry, each naming one of its material slots
     std::uint32_t batch_count = 0;
-    if (!r.u32(batch_count) || batch_count != 1) {
-        report = "invalid: each current static MeshGeometry requires one mesh batch";
+    if (!r.u32(batch_count) || batch_count == 0 || batch_count > 256) {
+        report = "invalid: a MeshGeometry needs 1..256 mesh batches";
         return false;
     }
-    std::uint32_t material_index = 0, first_triangle = 0, triangle_count = 0, bone_set = 0;
-    if (!r.u32(material_index) || !r.u32(first_triangle) || !r.u32(triangle_count) || !r.u32(bone_set)) {
-        report = "invalid: " + r.err;
-        return false;
+    std::uint32_t next_triangle = 0, highest_material = 0;
+    for (std::uint32_t b = 0; b < batch_count; ++b) {
+        std::uint32_t material_index = 0, first_triangle = 0, triangle_count = 0, bone_set = 0;
+        if (!r.u32(material_index) || !r.u32(first_triangle) || !r.u32(triangle_count) || !r.u32(bone_set)) {
+            report = "invalid: " + r.err;
+            return false;
+        }
+        if (first_triangle != next_triangle || triangle_count == 0 || bone_set != 0) {
+            report = "invalid: static mesh batch is inconsistent";
+            return false;
+        }
+        next_triangle += triangle_count;
+        highest_material = std::max(highest_material, material_index);
     }
-    if (material_index != 0 || first_triangle != 0 || triangle_count != index_count / 3 || bone_set != 0) {
-        report = "invalid: static mesh batch is inconsistent";
+    if (next_triangle != index_count / 3) {
+        report = "invalid: mesh batches don't cover the geometry";
         return false;
     }
     if (!r.skip(40)) { report = "invalid: " + r.err; return false; }
-    std::uint32_t slot_count = 0, slot_hash = 0, geometry_trailing = 0;
-    if (!r.u32(slot_count) || slot_count != 1 || !r.u32(slot_hash) || !r.u32(geometry_trailing) || geometry_trailing != 0) {
+    std::uint32_t slot_count = 0, geometry_trailing = 0;
+    if (!r.u32(slot_count) || slot_count == 0 || slot_count <= highest_material) {
+        report = "invalid: static material-slot geometry footer changed";
+        return false;
+    }
+    summary.slot_hashes.clear();
+    for (std::uint32_t k = 0; k < slot_count; ++k) {
+        std::uint32_t slot_hash = 0;
+        if (!r.u32(slot_hash)) { report = "invalid: " + r.err; return false; }
+        summary.slot_hashes.push_back(slot_hash);
+    }
+    if (!r.u32(geometry_trailing) || geometry_trailing != 0) {
         report = "invalid: static material-slot geometry footer changed";
         return false;
     }
 
     summary.vertices = vertex_count;
     summary.triangles = index_count / 3;
-    summary.slot_hash = slot_hash;
     summary.skinned = skinned;
     return true;
 }
 
 } // namespace
 
-bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
+bool validate_unit_v118(const std::filesystem::path& path, std::string& report,
                         const std::string& expected_state_machine_resource) {
     std::vector<std::uint8_t> file_bytes;
     if (!read_file(path, file_bytes, report)) return false;
@@ -385,7 +409,7 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
     if (file_bytes.size() >= 4) {
         std::uint32_t first = 0;
         std::memcpy(&first, file_bytes.data(), 4);
-        if (first == 115) {
+        if (first == 118) {
             body = file_bytes;
         } else {
             std::string envelope_error;
@@ -407,8 +431,8 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
 
     Reader r{&body};
     std::uint32_t version = 0, geometry_count = 0;
-    if (!r.u32(version) || version != 115) {
-        report = "invalid: UNIT version is not 115";
+    if (!r.u32(version) || version != 118) {
+        report = "invalid: UNIT version is not 118";
         return false;
     }
     if (!r.u32(geometry_count) || geometry_count == 0 || geometry_count >= 65535u) {
@@ -422,7 +446,7 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
     std::uint64_t total_triangles = 0;
     for (std::uint32_t i = 0; i < geometry_count; ++i) {
         if (!validate_geometry(r, body, geometries[i], report)) return false;
-        geometry_slots.insert(geometries[i].slot_hash);
+        geometry_slots.insert(geometries[i].slot_hashes.begin(), geometries[i].slot_hashes.end());
         total_vertices += geometries[i].vertices;
         total_triangles += geometries[i].triangles;
     }
@@ -481,7 +505,6 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
     for (const auto node : simple_group_nodes) {
         if (node != 0xffffffffu && node >= node_count) { report = "invalid: simple animation group references a missing SceneGraph node"; return false; }
     }
-    const std::uint32_t renderer_start = node_count - geometry_count;
     const std::size_t local_start = r.p;
     const std::size_t local_float_count = static_cast<std::size_t>(node_count) * 15u;
     if (!finite_float_region(body, local_start, local_float_count) || !r.skip(local_float_count * sizeof(float))) {
@@ -506,10 +529,8 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
                 report = "invalid: synthetic UNIT root SceneGraph linkage changed";
                 return false;
             }
-        } else if (parent_type != 1 || parent_index >= index || parent_index >= renderer_start) {
-            report = index < renderer_start
-                ? "invalid: authored SceneGraph node parent must be an earlier authored node"
-                : "invalid: renderer SceneGraph node parent must be the root or an authored node";
+        } else if (parent_type != 1 || parent_index >= index) {
+            report = "invalid: a SceneGraph node's parent must be an earlier node";
             return false;
         }
     }
@@ -540,15 +561,15 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
             return false;
         }
         const std::uint32_t expected_ref = i + 1u;
-        const std::uint32_t renderer_ref = renderer_start + i;
         const bool skinned = skin_ref != 0;
         const bool valid_skin_ref = !skinned || (skin_ref > geometry_count && skin_ref <= geometry_count + skin_count);
-        const bool valid_node_ref = node_ref == renderer_ref && mesh_name == scene_names[renderer_ref];
+        // a mesh draws on a node of its own name (a renderer node, or the scene node it is named after)
+        const bool valid_node_ref = node_ref < node_count && mesh_name == scene_names[node_ref];
         if (!valid_node_ref || geometry_ref != expected_ref ||
             skinned != geometries[i].skinned || !valid_skin_ref ||
             // 0x8 drawn by a LOD, 0x4 culling disabled (earlier builds set it on every mesh)
-            ((render_flags & ~0xCu) != 0x000c2003u && (render_flags & ~0xCu) != 0x000c2001u &&
-             (render_flags & ~0xCu) != 0x00002002u && (render_flags & ~0xCu) != 0x00000001u) ||
+            ((render_flags & ~0x3Cu) != 0x000c2003u && (render_flags & ~0x3Cu) != 0x000c2001u &&
+             (render_flags & ~0x3Cu) != 0x00002002u && (render_flags & ~0x3Cu) != 0x00000001u) ||
             kind != 3 || enabled != 1) {
             char detail[160];
             std::snprintf(detail, sizeof detail, " (mesh %u: node %u, geometry %u, skin %u, render flags 0x%x, kind %u, enabled %u)",
@@ -580,7 +601,16 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
     const std::set<std::uint32_t> scene_node_set(scene_names.begin(), scene_names.end());
     for (std::uint32_t a = 0; a < primary_actor_count; ++a)
         if (!validate_primary_actor(r, scene_node_set, report)) return false;
-    for (int i = 0; i < 3; ++i) if (!zero_u32(r, "late static object family", report)) return false;
+    for (int i = 0; i < 2; ++i) if (!zero_u32(r, "late static object family", report)) return false;
+    // cameras: 32-byte records {name, node, near, far, vertical fov, float, u16, u16, u32}
+    std::uint32_t camera_count = 0;
+    if (!r.u32(camera_count) || camera_count > 4096u || !r.need(32ull * camera_count)) { report = "invalid: UNIT camera section"; return false; }
+    for (std::uint32_t i = 0; i < camera_count; ++i) {
+        std::uint32_t node = 0;
+        std::memcpy(&node, body.data() + r.p + 32ull * i + 4, 4);
+        if (node == 0 || node >= node_count) { report = "invalid: camera is bound to a missing SceneGraph node"; return false; }
+    }
+    r.p += 32ull * camera_count;
     std::uint32_t light_count = 0, shadow_lights = 0;
     if (!r.u32(light_count) || light_count > 4096u) { report = "invalid: UNIT light count"; return false; }
     for (std::uint32_t i = 0; i < light_count; ++i) {
@@ -592,7 +622,7 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
             if (!finite_f32(r, value)) { report = "invalid: light color, intensity or shape parameter is non-finite"; return false; }
         }
         if (!r.u32(flags) || !r.u32(type)) { report = "invalid: " + r.err; return false; }
-        if (type > 1u && type != 6u && type != 7u) { report = "invalid: only omni, spot, disk and rectangle UNIT lights are emitted"; return false; }
+        if (type > 2u && type != 6u && type != 7u) { report = "invalid: only omni, spot, box, disk and rectangle UNIT lights are emitted"; return false; }
         if (flags & 2u) { report = "invalid: UNIT light is disabled"; return false; }
         if (flags & 1u) ++shadow_lights;
         if (!r.need(16 + 19 * 4)) { report = "invalid: truncated UNIT light record"; return false; }
@@ -678,36 +708,24 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
         report = "invalid: UNIT animation-blender flag is truncated or not boolean";
         return false;
     }
-    std::uint32_t state_machine_size = 0;
-    if (!r.u32(state_machine_size) || state_machine_size > 4096u || !r.need(state_machine_size)) {
-        report = "invalid: animation state machine path is truncated or too long";
+    std::uint64_t state_machine_resource = 0;
+    if (!r.u64(state_machine_resource)) {
+        report = "invalid: animation state machine name is truncated";
         return false;
     }
-    std::string state_machine_resource;
-    state_machine_resource.reserve(state_machine_size);
-    for (std::uint32_t i = 0; i < state_machine_size; ++i) {
-        const auto c = body[r.p + i];
-        if (c == 0 || c < 0x20 || c >= 0x7f || c == '\\' || c == ':' || c == '*' || c == '?' ||
-            c == '"' || c == '<' || c == '>' || c == '|') {
-            report = "invalid: animation state machine path contains an invalid byte";
-            return false;
-        }
-        state_machine_resource.push_back(static_cast<char>(c));
-    }
-    r.p += state_machine_size;
-    if ((animated != 0) != !state_machine_resource.empty()) {
+    if ((animated != 0) != (state_machine_resource != 0)) {
         report = animated ? "invalid: UNIT animation-blender flag is set without a state machine"
                           : "invalid: UNIT references a state machine but the animation-blender flag is clear "
                             "(the engine never instances it)";
         return false;
     }
-    if (!state_machine_resource.empty() &&
-        (!unit_name_hash || stingray::resource_name_hash(state_machine_resource) != unit_name_hash)) {
-        report = "invalid: animation state machine path does not share the UNIT resource identity";
+    if (state_machine_resource != 0 && (!unit_name_hash || state_machine_resource != unit_name_hash)) {
+        report = "invalid: animation state machine does not share the UNIT resource identity";
         return false;
     }
-    if (!expected_state_machine_resource.empty() && state_machine_resource != expected_state_machine_resource) {
-        report = "invalid: UNIT animation state machine path differs from its graph dependency";
+    if (!expected_state_machine_resource.empty() &&
+        state_machine_resource != stingray::resource_name_hash(expected_state_machine_resource)) {
+        report = "invalid: UNIT animation state machine differs from its graph dependency";
         return false;
     }
 
@@ -831,13 +849,14 @@ bool validate_unit_v115(const std::filesystem::path& path, std::string& report,
         return false;
     }
     if (!zero_u32(r, "final UNIT field", report)) return false;
+    if (!zero_u32(r, "UNIT spline section", report)) return false;
     if (r.p != body.size()) {
         report = "invalid: " + std::to_string(body.size() - r.p) + " trailing byte(s) after UNIT contract";
         return false;
     }
 
     std::ostringstream ss;
-    ss << "valid UNIT v115: " << geometry_count << " packed mesh primitive(s), "
+    ss << "valid UNIT v118: " << geometry_count << " packed mesh primitive(s), "
        << skinned_geometry_count << " skinned, "
        << node_count << " SceneGraph node(s), " << total_vertices << " vertices, "
        << total_triangles << " triangles, " << material_count << " material slot(s), "

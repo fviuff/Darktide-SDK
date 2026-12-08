@@ -252,8 +252,6 @@ set(DARKTIDE_COMPILER_CORE_SOURCES
     src/app/compiler.cpp
     src/app/asset_settings.cpp
     src/app/source_inspection.cpp
-    src/app/terrain_commands.cpp
-    src/compiler/terrain_builder.cpp
     src/gltf/glb_loader.cpp
     src/gltf/json_value.cpp
     src/gltf/gltf_images.cpp
@@ -287,11 +285,11 @@ set(DARKTIDE_COMPILER_CORE_SOURCES
     src/stingray/flow/flow_authoring.cpp
     src/stingray/physics/physx_cooking.cpp
     src/stingray/physics/authored_physics.cpp
-    src/stingray/unit/unit_v115.cpp
+    src/stingray/unit/unit_v118.cpp
+    src/stingray/unit/wrap_deform.cpp
     src/stingray/unit/script_data.cpp
     src/stingray/unit/unit_reader.cpp
     src/stingray/unit/unit_collision.cpp
-    src/stingray/terrain/terrain.cpp
     src/stingray/unit/unit_identity.cpp
     src/stingray/bones/bones_writer.cpp
     src/stingray/bones/bone_identity.cpp
@@ -310,22 +308,11 @@ set(DARKTIDE_COMPILER_CORE_SOURCES
     src/stingray/animation/animation_fitter.cpp
     src/stingray/animation/animation_evaluator.cpp
     src/stingray/animation/animation_reader.cpp
-    src/stingray/level/level_reader.cpp
     src/stingray/dynamic_data.cpp
-    src/stingray/level/level_document.cpp
-    src/stingray/level/level_light.cpp
-    src/stingray/level/level_prototypes.cpp
-    src/stingray/level/level_prototype_writer.cpp
-    src/stingray/level/level_package.cpp
-    src/stingray/level/level_navigation.cpp
-    src/stingray/level/level_navigation_inputs.cpp
     src/stingray/lua_data_compiler.cpp
-    src/stingray/navigation/gwnav_generator.cpp
-    src/stingray/navigation/navdata_reader.cpp
     src/stingray/volume_record.cpp
     src/stingray/lua_constants.cpp
     src/stingray/lua_components.cpp
-    src/stingray/shading_environment/shading_environment.cpp
     src/stingray/state_machine/state_machine_writer.cpp
     src/stingray/state_machine/state_machine_reader.cpp
     src/validation/unit_validator.cpp

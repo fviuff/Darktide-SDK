@@ -928,6 +928,12 @@ def export_asset(context, path, donor_path_converter=None):
                 if _asset_options(scene).weapon_materials:
                     intent["weapon"] = True
                 material[MATERIAL_SCHEMA_KEY] = intent
+        for material in materials:
+            follows = material.dt_material.follows_body
+            if follows != "none" and MATERIAL_SCHEMA_KEY in material:
+                intent = material[MATERIAL_SCHEMA_KEY].to_dict()
+                intent["wrap_deform"] = follows
+                material[MATERIAL_SCHEMA_KEY] = intent
         kwargs = {"filepath": os.fspath(path), "export_format": "GLB"}
         operator = bpy.ops.export_scene.gltf
         if _asset_options(scene).only_weighted_bones:

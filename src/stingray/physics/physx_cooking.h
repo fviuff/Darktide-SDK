@@ -69,7 +69,7 @@ bool build_actor(const std::vector<Primitive>& primitives,
                  PhysicsActor& actor,
                  std::string& error);
 
-// Serialize one v115 actor record with native cooked or primitive shapes.
+// Serialize one v118 actor record with native cooked or primitive shapes.
 // node_bound selects the template mapping for bodies that also live in the
 // UNIT's PhysX collection (ragdolls, jointed parts).
 bool serialize_actor(const PhysicsActor& actor,

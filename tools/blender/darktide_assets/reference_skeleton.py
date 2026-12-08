@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import struct
 
 
@@ -107,8 +108,8 @@ def _read_unit(blob):
     """The scene graph nodes, and the reader standing after the mesh objects (at the actors)."""
     body, _stream_name = _body(blob, "UNIT")
     reader = _Reader(body)
-    if reader.u32() != 0x73:
-        raise ReferenceSkeletonError("Unsupported UNIT version; expected 0x73")
+    if reader.u32() != 0x76:
+        raise ReferenceSkeletonError("Unsupported UNIT version; expected 0x76")
     count = reader.u32()
     if count > 1_000_000:
         raise ReferenceSkeletonError("UNIT contains an implausible mesh count")
@@ -192,6 +193,18 @@ def _murmur64(text):
     return value
 
 
+_bone_names = None
+
+
+def bone_name_table():
+    """IdString32 -> name for every bone name the game's skeletons are known to use (bone_names.json)."""
+    global _bone_names
+    if _bone_names is None:
+        with open(os.path.join(os.path.dirname(__file__), "bone_names.json"), encoding="utf-8") as source:
+            _bone_names = {_murmur64(name) >> 32: name for name in json.load(source)}
+    return _bone_names
+
+
 def _parse_bones(blob, resource_name=None):
     body, stream_name = _body(blob, "BONES", resource_name)
     if stream_name:
@@ -212,6 +225,13 @@ def _parse_bones(blob, resource_name=None):
                                        for index, lod in enumerate(lods)):
         raise ReferenceSkeletonError("BONES LOD table is invalid")
     cursor += 4 * lod_count
+    if cursor == len(body):
+        # the game's BONES carry only the hashes: names come from the add-on's table, unknown ones stay "#<hash>"
+        table = bone_name_table()
+        names = [table.get(name_hash, "#%08x" % name_hash) for name_hash in hashes]
+        if len(set(hashes)) != len(hashes):
+            raise ReferenceSkeletonError("BONES contains duplicate hashes")
+        return names, hashes
     names = []
     for _ in range(bone_count):
         try:
